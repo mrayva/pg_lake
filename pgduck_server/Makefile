@@ -6,6 +6,11 @@ PG_CONFIG ?= pg_config
 # Get LIBDIR INCLUDE_DIR from pg_config
 PG_LIBDIR := $(shell $(PG_CONFIG) --libdir)
 PG_INCLUDEDIR = $(shell $(PG_CONFIG) --includedir)
+# libpgcommon.a/libpgport.a live under --pkglibdir, not --libdir, on
+# PGDG/Debian-style packaged installs where those two differ (they only
+# coincide on a from-source build with everything under one prefix, which
+# is presumably why this was never hit upstream).
+PG_PKGLIBDIR := $(shell $(PG_CONFIG) --pkglibdir)
 
 # PGXS: Locates PostgreSQL extension building infrastructure using 'pg_config'.
 PGXS := $(shell $(PG_CONFIG) --pgxs)
@@ -21,7 +26,7 @@ PG_CPPFLAGS = -std=gnu11 -I$(PG_INCLUDEDIR) -Iinclude -DPG_LAKE_DELTA_SUPPORT=$(
 # Add dependencies
 SHLIB_LINK_INTERNAL = $(libpq)
 
-PG_LDFLAGS  = -lduckdb -L$(PG_LIBDIR) -Wl,-rpath,$(PG_LIBDIR)
+PG_LDFLAGS  = -lduckdb -L$(PG_LIBDIR) -Wl,-rpath,$(PG_LIBDIR) -L$(PG_PKGLIBDIR)
 
 # capture all objects in the current directory and in subdirectories
 OBJS = $(patsubst %.c,%.o,$(wildcard src/*.c)) $(patsubst %.c,%.o,$(wildcard src/*/*.c))

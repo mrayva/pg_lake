@@ -337,13 +337,28 @@ duckdb_global_init(char *databaseFilePath,
 		return DUCKDB_INITIALIZATION_ERROR;
 
 	/*
-	 * spatial is not a built-in module and does not work to be autoinstalled
+	 * spatial is not a built-in module and does not work to be autoinstalled.
+	 * Treat its absence as non-fatal: a build that doesn't vendor a local
+	 * spatial.duckdb_extension (e.g. missing GDAL/GEOS/PROJ at build time)
+	 * would otherwise refuse to start the whole server over one optional
+	 * extension, taking down parquet/httpfs/json/icu/aws/azure support --
+	 * all independent of spatial -- along with it. Only geometry-column
+	 * features (pg_lake_spatial) need this; core Iceberg table support does
+	 * not. spatialLoaded gates the spatial-only GLOBAL settings below, which
+	 * fail with a Catalog Error if spatial never loaded.
 	 */
-	if (allowExtensionInstall && run_command_on_duckdb("INSTALL spatial") == DuckDBError)
-		return DUCKDB_INITIALIZATION_ERROR;
+	bool		spatialLoaded = true;
 
-	if (run_command_on_duckdb("LOAD spatial") == DuckDBError)
-		return DUCKDB_INITIALIZATION_ERROR;
+	if (allowExtensionInstall && run_command_on_duckdb("INSTALL spatial") == DuckDBError)
+	{
+		PGDUCK_SERVER_WARN("could not install DuckDB spatial extension; geometry features will be unavailable");
+		spatialLoaded = false;
+	}
+	else if (run_command_on_duckdb("LOAD spatial") == DuckDBError)
+	{
+		PGDUCK_SERVER_WARN("could not load DuckDB spatial extension; geometry features will be unavailable");
+		spatialLoaded = false;
+	}
 
 #if PG_LAKE_DELTA_SUPPORT == 1
 
@@ -431,12 +446,18 @@ duckdb_global_init(char *databaseFilePath,
 			return DUCKDB_INITIALIZATION_ERROR;
 	}
 
+	if (spatialLoaded)
 	{
 		/*
 		 * Keep GeoParquet columns as WKB blobs. The reader otherwise runs
 		 * ST_GeomFromWKB while scanning, which throws for a geometry DuckDB
 		 * cannot represent (CIRCULARSTRING and the other curve types) and
 		 * leaves no way to read the bytes, not even TRY_CAST(col AS BLOB).
+		 * Both this and geometry_always_xy below are spatial-extension-only
+		 * GLOBAL settings -- setting either without spatial loaded fails with
+		 * a Catalog Error ("not in the catalog, but it exists in the spatial
+		 * extension"), so they're gated the same way spatial's own
+		 * INSTALL/LOAD is above.
 		 */
 		if (snprintf(setCommand, 1024, "SET GLOBAL enable_geoparquet_conversion TO 'false'") < 0)
 		{
@@ -447,6 +468,7 @@ duckdb_global_init(char *databaseFilePath,
 			return DUCKDB_INITIALIZATION_ERROR;
 	}
 
+	if (spatialLoaded)
 	{
 		/*
 		 * Pin the current axis order. DuckDB warns that it will flip the
