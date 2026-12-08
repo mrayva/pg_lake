@@ -27,10 +27,13 @@
 
 
 static void AvroFileReaderClose(AvroReader * reader);
+static bool ReadRecord(AvroReader * reader, AvroParseFunction parseFn, void *entry, void *context,
+					   bool freeRecord);
 static bool GetFieldValue(avro_value_t * record, char *fieldName, AvroFieldRequired required,
 						  avro_value_t * fieldValue);
 static bool GetFieldArrayValue(avro_value_t * record, char *fieldName, AvroFieldRequired required,
 							   avro_value_t * fieldValue, size_t *itemCount);
+static void *AllocateFieldEntries(char *fieldName, size_t entrySize, size_t itemCount);
 static bool AvroPrepareGetNullable(avro_value_t * record, char *fieldName,
 								   AvroFieldRequired required, avro_value_t * innerValue);
 static avro_type_t AvroGetUnionNotNullType(avro_value_t * unionValue);
@@ -114,6 +117,26 @@ AvroFileReaderClose(AvroReader * reader)
 bool
 AvroReaderReadRecord(AvroReader * reader, AvroParseFunction parseFn, void *entry, void *context)
 {
+	return ReadRecord(reader, parseFn, entry, context, false);
+}
+
+
+/*
+ * AvroReaderReadTransientRecord is AvroReaderReadRecord for parse functions
+ * that copy whatever they keep: the record is freed once parseFn returns, so
+ * reading a file holds one record at a time rather than all of them.
+ */
+bool
+AvroReaderReadTransientRecord(AvroReader * reader, AvroParseFunction parseFn, void *entry, void *context)
+{
+	return ReadRecord(reader, parseFn, entry, context, true);
+}
+
+
+static bool
+ReadRecord(AvroReader * reader, AvroParseFunction parseFn, void *entry, void *context,
+		   bool freeRecord)
+{
 	/*
 	 * always start with a new top level record, otherwise we will get
 	 * duplicate values for some of the fields of different records
@@ -126,6 +149,9 @@ AvroReaderReadRecord(AvroReader * reader, AvroParseFunction parseFn, void *entry
 
 	if (rc == EOF)
 	{
+		if (freeRecord)
+			avro_value_decref(&record);
+
 		return false;
 	}
 
@@ -135,6 +161,9 @@ AvroReaderReadRecord(AvroReader * reader, AvroParseFunction parseFn, void *entry
 	}
 
 	parseFn(&record, entry, context);
+
+	if (freeRecord)
+		avro_value_decref(&record);
 
 	return true;
 }
@@ -338,7 +367,7 @@ AvroGetObjectArrayField(avro_value_t * record, char *fieldName, AvroFieldRequire
 	}
 
 	/* allocate N entries */
-	char	   *entries = palloc0(entrySize * itemCount);
+	char	   *entries = AllocateFieldEntries(fieldName, entrySize, itemCount);
 
 	*arrayPointer = entries;
 	*lengthPointer = itemCount;
@@ -375,7 +404,7 @@ AvroGetInt32ArrayField(avro_value_t * record, char *fieldName, AvroFieldRequired
 	}
 
 	/* allocate N entries */
-	int32_t    *entries = palloc0(sizeof(int32_t) * itemCount);
+	int32_t    *entries = AllocateFieldEntries(fieldName, sizeof(int32_t), itemCount);
 
 	*arrayPointer = entries;
 	*lengthPointer = itemCount;
@@ -413,7 +442,7 @@ AvroGetInt64ArrayField(avro_value_t * record, char *fieldName, AvroFieldRequired
 	}
 
 	/* allocate N entries */
-	int64_t    *entries = palloc0(sizeof(int64_t) * itemCount);
+	int64_t    *entries = AllocateFieldEntries(fieldName, sizeof(int64_t), itemCount);
 
 	*arrayPointer = entries;
 	*lengthPointer = itemCount;
@@ -459,7 +488,7 @@ AvroGetMapField(avro_value_t * record, char *fieldName, AvroFieldRequired requir
 	}
 
 	/* allocate N entries */
-	entries = palloc0(entrySize * itemCount);
+	entries = AllocateFieldEntries(fieldName, entrySize, itemCount);
 
 	*arrayPointer = entries;
 	*lengthPointer = itemCount;
@@ -469,7 +498,7 @@ AvroGetMapField(avro_value_t * record, char *fieldName, AvroFieldRequired requir
 		avro_value_t child;
 		const char *key = NULL;
 
-		if (avro_value_get_by_index(&fieldValue, 0, &child, &key) != 0)
+		if (avro_value_get_by_index(&fieldValue, itemIndex, &child, &key) != 0)
 		{
 			ereport(ERROR, (errmsg("could not get map element %d", itemIndex)));
 		}
@@ -567,6 +596,10 @@ AvroExtractNullableFieldFromRecordByIndex(avro_value_t * record, int index,
 	{
 		rc = avro_value_get_bytes(&fieldValue, (const void **) value, valueLength);
 	}
+	else if (fieldType == AVRO_FIXED)
+	{
+		rc = avro_value_get_fixed(&fieldValue, (const void **) value, valueLength);
+	}
 	else if (fieldType == AVRO_FLOAT)
 	{
 		*value = palloc0(sizeof(float));
@@ -610,6 +643,16 @@ AvroExtractNullableFieldFromRecordByIndex(avro_value_t * record, int index,
 				(errcode(ERRCODE_INTERNAL_ERROR),
 				 errmsg("Failed to extract nullable field value %s", avro_strerror())));
 	}
+	/* Avro owns these buffers and reuses them on the next record. */
+	if (fieldType == AVRO_STRING || fieldType == AVRO_BYTES || fieldType == AVRO_FIXED)
+	{
+		void	   *copy = palloc(Max(*valueLength, 1));
+
+		if (*valueLength > 0)
+			memcpy(copy, *value, *valueLength);
+		*value = copy;
+	}
+
 }
 
 /*
@@ -691,13 +734,35 @@ GetFieldArrayValue(avro_value_t * record, char *fieldName, AvroFieldRequired req
 
 
 /*
+ * AllocateFieldEntries allocates a zeroed array of itemCount entries of
+ * entrySize bytes for fieldName. itemCount comes from the file, so check
+ * that the size does not overflow before allocating.
+ */
+static void *
+AllocateFieldEntries(char *fieldName, size_t entrySize, size_t itemCount)
+{
+	Assert(entrySize > 0);
+
+	if (itemCount > MaxAllocSize / entrySize)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("%s has too many entries: %zu", fieldName, itemCount)));
+	}
+
+	return palloc0(entrySize * itemCount);
+}
+
+
+/*
  * AvroPrepareGetNullable is a helper function for getting the value
  * from a [null,?] union.
  *
  * Nullable and present are separate questions: a writer may leave an
  * optional field out of the schema entirely rather than write it as null.
  * An absent AVRO_FIELD_OPTIONAL field reads as "not set", same as an
- * explicit null.
+ * explicit null. A writer may also declare the field without the union,
+ * as v1 manifests declare snapshot_id; its value is then always set.
  */
 static bool
 AvroPrepareGetNullable(avro_value_t * record, char *fieldName, AvroFieldRequired required,
@@ -717,7 +782,8 @@ AvroPrepareGetNullable(avro_value_t * record, char *fieldName, AvroFieldRequired
 
 	if (avro_value_get_type(&unionValue) != AVRO_UNION)
 	{
-		ereport(ERROR, (errmsg("%s is not a nullable field", fieldName)));
+		*innerValue = unionValue;
+		return true;
 	}
 
 	if (avro_value_get_current_branch(&unionValue, innerValue) != 0)
@@ -745,12 +811,10 @@ AvroGetUnionNotNullType(avro_value_t * unionValue)
 	avro_schema_t firstSchema = avro_schema_union_branch(schema, 0);
 	avro_schema_t otherSchema = avro_schema_union_branch(schema, 1);
 
-	if (is_avro_null(firstSchema))
-	{
-		return avro_typeof(otherSchema);
-	}
-	else
-	{
-		return avro_typeof(firstSchema);
-	}
+	avro_schema_t valueSchema = is_avro_null(firstSchema) ? otherSchema : firstSchema;
+
+	/* Named fixed references carry values of their target type. */
+	if (is_avro_link(valueSchema))
+		valueSchema = avro_schema_link_target(valueSchema);
+	return avro_typeof(valueSchema);
 }

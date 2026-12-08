@@ -337,6 +337,26 @@ def test_two_modifying_ctes(create_writable_tables, pg_conn):
 
     pg_conn.rollback()
 
+    # same with joins that repeat the target row, which use update tracking
+    error = run_command(
+        """
+        WITH d1 AS (
+            DELETE FROM test_table USING generate_series(1, 10) s
+            WHERE name = 'Alice' RETURNING age
+        ),
+        d2 AS (
+            UPDATE test_table SET age = age + 1 FROM generate_series(1, 10) s
+            WHERE name = 'Alice' RETURNING age
+        )
+        SELECT * FROM d1 UNION ALL SELECT * FROM d2;
+    """,
+        pg_conn,
+        raise_error=False,
+    )
+    assert "pg_lake table test_table cannot be updated by multiple operations" in error
+
+    pg_conn.rollback()
+
 
 def test_system_column(create_writable_tables, pg_conn):
     error = run_command(
@@ -360,6 +380,186 @@ def test_system_column(create_writable_tables, pg_conn):
     assert "is not supported" in error
 
     pg_conn.rollback()
+
+
+def test_delete_join_repeated_rows(pg_conn, s3, extension, with_default_location):
+    """
+    A join that matches a target row many times must delete it only once.
+    Counting the duplicates would make the deleted row count reach the live
+    row count of the file, which removes the whole file including rows that
+    the DELETE never matched.
+    """
+    location = f"s3://{TEST_BUCKET}/test_delete_join_repeated_rows/"
+
+    run_command(
+        f"""
+        CREATE SCHEMA test_delete_repeated;
+        CREATE FOREIGN TABLE test_delete_repeated.target (id int, val int)
+        SERVER pg_lake OPTIONS (location '{location}', writable 'true', format 'parquet');
+        INSERT INTO test_delete_repeated.target VALUES (1, 0), (2, 0), (3, 0);
+
+        CREATE TABLE test_delete_repeated.target_iceberg USING iceberg
+        AS SELECT * FROM test_delete_repeated.target;
+    """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    for table_name in ["target", "target_iceberg"]:
+        # an earlier joined UPDATE in the same transaction must not affect
+        # deduplication in the DELETE
+        run_command(
+            f"""
+            UPDATE test_delete_repeated.{table_name} t SET val = t.val + 1
+            FROM generate_series(1, 10) s
+            WHERE t.id IN (1, 2)
+        """,
+            pg_conn,
+        )
+
+        result = run_query(
+            f"""
+            DELETE FROM test_delete_repeated.{table_name} t
+            USING generate_series(1, 10) s
+            WHERE t.id = 1
+            RETURNING t.id
+        """,
+            pg_conn,
+        )
+        assert [tuple(row) for row in result] == [(1,)]
+        pg_conn.commit()
+
+        result = run_query(
+            f"SELECT id, val FROM test_delete_repeated.{table_name} ORDER BY id",
+            pg_conn,
+        )
+        assert [tuple(row) for row in result] == [(2, 1), (3, 0)]
+
+    run_command("DROP SCHEMA test_delete_repeated CASCADE", pg_conn)
+    pg_conn.commit()
+
+
+def test_delete_row_number_versioned_datum_offset(
+    pg_conn, s3, extension, with_default_location
+):
+    """
+    A row ID is stored in a ctid whose offset is the low 16 bits of the file
+    row number, so file row number 0x1fffc gets offset 0xfffc. On PostgreSQL
+    versions that version composite datums, that offset marks a tuple as a
+    versioned datum, and storing it with the row ID in t_data->t_ctid made the
+    slot read the block number as the version and fail with "using outdated
+    tuple descriptor when deforming row type".
+    """
+    run_command(
+        """
+        CREATE TABLE test_delete_versioned_offset (id bigint, val text) USING iceberg;
+        INSERT INTO test_delete_versioned_offset
+        SELECT s, 'x' FROM generate_series(0, 196605) s;
+    """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    # file row numbers 0x1fffc and 0x2fffc, so the block numbers 1 and 2 cannot
+    # both match the version of the table's row type
+    for row_number in [0x1FFFC, 0x2FFFC]:
+        result = run_query(
+            f"""
+            DELETE FROM test_delete_versioned_offset
+            WHERE id BETWEEN {row_number - 1} AND {row_number + 1}
+            RETURNING id, val
+        """,
+            pg_conn,
+        )
+        assert [tuple(row) for row in result] == [
+            (row_number - 1, "x"),
+            (row_number, "x"),
+            (row_number + 1, "x"),
+        ]
+
+        result = run_query(
+            f"""
+            UPDATE test_delete_versioned_offset SET val = 'y'
+            WHERE id BETWEEN {row_number - 1} AND {row_number + 1}
+            RETURNING id, val
+        """,
+            pg_conn,
+        )
+        assert result == []
+
+    pg_conn.rollback()
+
+    # the same rows through a parameterized DELETE, without RETURNING
+    run_command(
+        """
+        PREPARE delete_versioned_offset(bigint) AS
+        DELETE FROM test_delete_versioned_offset WHERE id < $1;
+        EXECUTE delete_versioned_offset(196000);
+    """,
+        pg_conn,
+    )
+
+    result = run_query("SELECT count(*) FROM test_delete_versioned_offset", pg_conn)
+    assert result[0][0] == 606
+
+    pg_conn.rollback()
+
+    run_command("DROP TABLE test_delete_versioned_offset", pg_conn)
+    pg_conn.commit()
+
+
+def test_delete_memory_per_row(superuser_conn, s3, extension, with_default_location):
+    """
+    ExecForeignDelete runs in the per-query memory context, so anything it
+    allocates per row and does not free grows ExecutorState with the number of
+    deleted rows. A large DELETE could run the backend out of memory.
+
+    Reading pg_backend_memory_contexts requires superuser.
+    """
+    columns = ", ".join(f"c{i} int" for i in range(1, 31))
+    values = ", ".join("s" for _ in range(1, 31))
+
+    run_command(
+        f"""
+        CREATE TABLE test_delete_memory (id bigint, {columns}) USING iceberg;
+        INSERT INTO test_delete_memory
+        SELECT s, {values} FROM generate_series(1, 200000) s;
+
+        -- a volatile function with an argument is called again for every row
+        CREATE FUNCTION test_delete_memory_used(bigint)
+        RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$
+        BEGIN
+            RETURN (SELECT sum(used_bytes) FROM pg_backend_memory_contexts
+                    WHERE name = 'ExecutorState');
+        END $$;
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    result = run_query(
+        """
+        DELETE FROM test_delete_memory WHERE id % 2 = 0
+        RETURNING test_delete_memory_used(id)
+    """,
+        superuser_conn,
+    )
+    assert len(result) == 100000
+
+    # leaking around 300 bytes per row would grow ExecutorState by ~30MB
+    used = [row[0] for row in result]
+    assert max(used) - min(used) < 1024 * 1024
+
+    superuser_conn.rollback()
+
+    run_command(
+        """
+        DROP FUNCTION test_delete_memory_used(bigint);
+        DROP TABLE test_delete_memory;
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
 
 
 def test_merge_on_read(pg_conn, extension):

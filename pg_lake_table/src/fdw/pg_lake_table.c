@@ -85,6 +85,7 @@
 #include "pg_lake/fdw/writable_table.h"
 #include "pg_lake/fdw/multi_data_file_dest.h"
 #include "pg_lake/iceberg/catalog.h"
+#include "pg_lake/iceberg/catalog_stats.h"
 #include "pg_lake/iceberg/compatibility_mode.h"
 #include "pg_lake/iceberg/operations/manifest_merge.h"
 #include "pg_lake/partitioning/partition_by_parser.h"
@@ -98,6 +99,7 @@
 #include "pg_lake/pgduck/iceberg_datum_validation.h"
 #include "pg_lake/pgduck/client.h"
 #include "pg_lake/pgduck/explain.h"
+#include "pg_lake/pgduck/query_engine.h"
 #include "pg_lake/pgduck/rewrite_query.h"
 #include "pg_lake/pgduck/serialize.h"
 #include "pg_lake/pgduck/write_data.h"
@@ -159,6 +161,7 @@ typedef struct PgLakeScanState
 	List	   *retrieved_attrs;	/* list of retrieved attribute numbers */
 
 	/* for remote query execution */
+	QueryEngine queryEngine;	/* query engine of the scanned relations */
 	PGDuckConnection *conn;		/* connection for the scan */
 	bool		prepared_statement_sent;	/* have we executed the prepared
 											 * statement? */
@@ -363,6 +366,7 @@ typedef struct FindResultRelationScanStateContext
 
 
 PgLakeModifyValidityCheckHookType PgLakeModifyValidityCheckHook = NULL;
+PgLakeForeignScanTupleHookType PgLakeForeignScanTupleHook = NULL;
 
 
 /*
@@ -1681,20 +1685,20 @@ postgresBeginForeignScan(ForeignScanState *node, int eflags)
 	fsstate = (PgLakeScanState *) palloc0(sizeof(PgLakeScanState));
 	node->fdw_state = (void *) fsstate;
 
+	List	   *rteList =
+		list_nth(fsplan->fdw_private, FdwScanPrivateRteList);
+
 	/*
-	 * Get connection to the foreign server.  Connection manager will
-	 * establish new connection if necessary.
+	 * Get connection to the query engine that serves the scanned relations.
 	 */
-	fsstate->conn = GetPGDuckConnection();
+	fsstate->queryEngine = GetQueryEngineForRteList(rteList, fsplan->checkAsUser);
+	fsstate->conn = GetQueryEngineConnection(fsstate->queryEngine, true);
 
 	/* Assign a unique ID for my cursor */
 	fsstate->prepared_statement_sent = false;
 
 	/* Get private info created by planner functions. */
 	fsstate->query = strVal(list_nth(fsplan->fdw_private, FdwScanPrivateSelectSql));
-
-	List	   *rteList =
-		list_nth(fsplan->fdw_private, FdwScanPrivateRteList);
 
 	int			rtindex;
 
@@ -1741,6 +1745,9 @@ postgresBeginForeignScan(ForeignScanState *node, int eflags)
 	fsstate->scanSnapshot =
 		CreatePgLakeScanSnapshot(rteList, restrictionList, paramListInfo,
 								 includeChildren, fsstate->resultRelationId);
+
+	if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
+		CountCatalogTableScans(rteList);
 
 	/*
 	 * We do some extra bookkeeping for scans that are part of an
@@ -1909,6 +1916,9 @@ postgresIterateForeignScan(ForeignScanState *node)
 	ExecStoreHeapTuple(fsstate->tuples[fsstate->next_tuple++],
 					   slot,
 					   false);
+
+	if (PgLakeForeignScanTupleHook != NULL)
+		PgLakeForeignScanTupleHook(node, slot);
 
 	return slot;
 }
@@ -2362,6 +2372,18 @@ postgresExecForeignDelete(EState *estate,
 	/* get the ctid value produced by RowIdRecordStringToItemPointer */
 	ItemPointer ctid = (ItemPointer) DatumGetPointer(ctidDatum);
 
+	/*
+	 * If the row was already deleted, we skip subsequent deletes in the same
+	 * command to match the behaviour of PostgreSQL. Otherwise, duplicates
+	 * would inflate the deleted row count of the file, which could cause the
+	 * whole file to be removed.
+	 */
+	if (fmstate->requiresUpdateTracking &&
+		!IsFirstUpdateOfTuple(&fmstate->updateTrackingState, ctid))
+	{
+		return NULL;
+	}
+
 	/* write a delete record for the file name and row number to a delete file */
 	DeleteSingleRow(fmstate, ctid);
 
@@ -2433,8 +2455,6 @@ StoreDeleteReturningSlot(TupleTableSlot *planSlot,
 {
 	TupleDesc	planSlotTupleDesc = planSlot->tts_tupleDescriptor;
 	TupleDesc	relationTupleDesc = returningSlot->tts_tupleDescriptor;
-	Datum	   *values = (Datum *) palloc0(relationTupleDesc->natts * sizeof(Datum));
-	bool	   *nulls = (bool *) palloc(relationTupleDesc->natts * sizeof(bool));
 
 	if (planSlotTupleDesc->natts == 0)
 		/* no RETURNING */
@@ -2443,6 +2463,13 @@ StoreDeleteReturningSlot(TupleTableSlot *planSlot,
 	if (relationTupleDesc->natts == 0)
 		/* 0 column table */
 		return;
+
+	/*
+	 * We are called once per deleted row in the per-query memory context, so
+	 * free values and nulls before returning.
+	 */
+	Datum	   *values = (Datum *) palloc0(relationTupleDesc->natts * sizeof(Datum));
+	bool	   *nulls = (bool *) palloc(relationTupleDesc->natts * sizeof(bool));
 
 	/*
 	 * make sure the tuple is fully deconstructed, since we'll use all the
@@ -2482,8 +2509,18 @@ StoreDeleteReturningSlot(TupleTableSlot *planSlot,
 	HeapTuple	returningTuple =
 		heap_form_tuple(returningSlot->tts_tupleDescriptor, values, nulls);
 
+	pfree(values);
+	pfree(nulls);
+
+	/*
+	 * Only set t_self, not t_data->t_ctid. heap_form_tuple stamps a composite
+	 * datum version into t_ctid, and our synthetic ctid can have offset
+	 * 0xfffc (VersionedDatumOffsetNumber in 18.7+), in which case its block
+	 * number would be read back as a bogus version and the slot would refuse
+	 * to deform the tuple.
+	 */
 	if (ctid)
-		returningTuple->t_self = returningTuple->t_data->t_ctid = *ctid;
+		returningTuple->t_self = *ctid;
 
 	bool		shouldFree = true;
 
@@ -2692,10 +2729,10 @@ IcebergErrorOrClampSlotInPlace(TupleTableSlot *slot, TupleDesc tupleDesc,
 		/*
 		 * Safe to assign directly: - temporal types
 		 * (date/timestamp/timestamptz) are pass-by-value, so clamped values
-		 * need no detoasting or copying. - numeric is pass-by-reference, but
-		 * the clamp function either returns the original datum unchanged or
-		 * sets isNull = true (NaN case), so no new allocation needs to be
-		 * managed.
+		 * need no detoasting or copying. - numeric and interval are
+		 * pass-by-reference, but the clamp function either returns the
+		 * original datum unchanged or sets isNull = true (NaN or infinite
+		 * interval), so no new allocation needs to be managed.
 		 */
 		slot->tts_values[i] = clamped;
 		slot->tts_isnull[i] = isNull;
@@ -3163,7 +3200,11 @@ postgresExplainForeignScan(ForeignScanState *node, ExplainState *es)
 
 	ExplainPropertyText("Engine", "DuckDB", es);
 
-	if (es->verbose)
+	if (!QueryEnginesEqual(fsstate->queryEngine, PGDUCK_QUERY_ENGINE))
+		ExplainPropertyText("Server", GetQueryEngineName(fsstate->queryEngine), es);
+
+	/* an external query engine reads no files that we know of */
+	if (es->verbose && QueryEnginesEqual(fsstate->queryEngine, PGDUCK_QUERY_ENGINE))
 	{
 		int			dataFileScans = 0;
 		int			deleteFileScans = 0;
@@ -3211,7 +3252,7 @@ postgresExplainForeignScan(ForeignScanState *node, ExplainState *es)
 	/*
 	 * Add EXPLAIN output for the actual query with read_parquet calls.
 	 */
-	ExplainPGDuckQuery(fullQuery, numParams, paramValues, es);
+	ExplainPGDuckQuery(fsstate->queryEngine, fullQuery, numParams, paramValues, es);
 }
 
 
@@ -3521,7 +3562,22 @@ fetch_more_data(ForeignScanState *node)
 		int			numrows;
 		int			i;
 
-		res = WaitForResult(fsstate->conn);
+		/*
+		 * The empty PGRES_TUPLES_OK ends the rows, but ReadyForQuery may
+		 * still be pending. Consume it before reporting EOF and closing the
+		 * connection.
+		 */
+		for (;;)
+		{
+			res = WaitForResult(fsstate->conn);
+			if (res == NULL || PQresultStatus(res) != PGRES_TUPLES_OK ||
+				PQntuples(res) != 0)
+				break;
+
+			PQclear(res);
+			res = NULL;
+		}
+
 		if (res == NULL)
 		{
 			fsstate->eof_reached = true;
@@ -3531,10 +3587,7 @@ fetch_more_data(ForeignScanState *node)
 		{
 			numrows = PQntuples(res);
 
-			/* one way of SingleRowMode to indicate we are at the end */
-			if (PQresultStatus(res) == PGRES_TUPLES_OK && numrows == 0)
-				fsstate->eof_reached = true;
-			else if (PQresultStatus(res) != PGRES_SINGLE_TUPLE)
+			if (PQresultStatus(res) != PGRES_SINGLE_TUPLE)
 			{
 				ThrowIfPGDuckResultHasError(fsstate->conn, res);
 			}
@@ -3751,11 +3804,12 @@ create_foreign_modify(Relation rel,
 
 			/*
 			 * If our subplan is not a foreign scan (of the relation being
-			 * updated), then it may produce duplicates and we need
+			 * updated or deleted), then it may produce duplicates and we need
 			 * deduplication.
 			 */
 			fmstate->requiresUpdateTracking =
-				operation == CMD_UPDATE && !IsA(subPlan, ForeignScan);
+				(operation == CMD_UPDATE || operation == CMD_DELETE) &&
+				!IsA(subPlan, ForeignScan);
 		}
 
 		/*
@@ -4671,6 +4725,13 @@ postgresExecForeignTruncate(List *relations,
 	{
 		Relation	relation = lfirst(relationCell);
 		Oid			relationId = RelationGetRelid(relation);
+
+		if (IsExternalEngineTable(relationId))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot truncate foreign table \"%s\"",
+							RelationGetRelationName(relation)),
+					 errdetail("Tables of an external query engine are read-only.")));
 
 		ErrorIfReadOnlyIcebergTable(relationId);
 

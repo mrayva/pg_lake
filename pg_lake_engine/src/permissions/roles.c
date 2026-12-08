@@ -34,6 +34,7 @@
 
 
 static void CheckUserSuppliedURL(const char *url);
+static bool IsWebURL(const char *url);
 static bool IsAllowedQueryParamKey(const char *param, size_t paramLen);
 static void CheckAzureURLHost(const char *url);
 static const char *AzureURLPrefix(const char *url);
@@ -169,6 +170,45 @@ ValidateStorageURL(const char *url)
 						errmsg("pg_lake: unsupported URL: \"%s\"", url)));
 
 	CheckUserSuppliedURL(url);
+}
+
+
+/*
+ * ErrorIfURLLeavesObjectStorage refuses an http(s):// URL that pg_lake read
+ * out of the file at referrerUrl, or out of a catalog response when
+ * referrerUrl is NULL, unless that file was itself read from a web server.
+ *
+ * Catalogs and Iceberg files in object storage only ever point to object
+ * storage.  A web URL there would have the server request a host chosen by
+ * whoever runs the catalog or wrote the file, whenever the table is attached
+ * or scanned, while creating a catalog server takes only lake_write and
+ * reading from web servers takes lake_read.  A table that a user named by an
+ * http(s):// URL stays readable, since naming the URL already took lake_read.
+ */
+void
+ErrorIfURLLeavesObjectStorage(const char *url, const char *referrerUrl)
+{
+	if (!IsWebURL(url) || (referrerUrl != NULL && IsWebURL(referrerUrl)))
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("pg_lake: Iceberg file URL \"%s\" does not point to object storage", url),
+			 referrerUrl != NULL ?
+			 errdetail("The URL is referenced by \"%s\".", referrerUrl) :
+			 errdetail("The URL was returned by the Iceberg catalog."),
+			 errhint("Iceberg table files have to be in object storage, such as s3://, gs:// or az://.")));
+}
+
+
+/*
+ * IsWebURL returns whether url is an http:// or https:// URL.
+ */
+static bool
+IsWebURL(const char *url)
+{
+	return strncmp(url, HTTP_URL_PREFIX, strlen(HTTP_URL_PREFIX)) == 0 ||
+		strncmp(url, HTTPS_URL_PREFIX, strlen(HTTPS_URL_PREFIX)) == 0;
 }
 
 
@@ -336,6 +376,56 @@ CheckAzureURLHost(const char *url)
 				 errdetail("URL contains a host outside pg_lake.allowed_azure_host_suffixes: \"%s\".", url),
 				 errhint("Use a host under one of: %s, or omit the host to use the endpoint from the Azure secret.",
 						 AllowedAzureHostSuffixes())));
+}
+
+
+/*
+ * IsAllowedAzureEndpoint returns whether an http(s) endpoint URL names a
+ * host pg_lake.allowed_azure_host_suffixes admits, holding an endpoint that
+ * did not come from a URL -- one a catalog vends, say -- to the rule a
+ * user-supplied Azure URL is held to.
+ *
+ * The host has to be a plain DNS name or IPv4 literal, optionally followed
+ * by a port.  Anything else is refused rather than parsed, because the
+ * Azure SDK parses the URL itself: userinfo, a backslash or an escape would
+ * let a host that passes the suffix match here send the request elsewhere.
+ */
+bool
+IsAllowedAzureEndpoint(const char *endpoint)
+{
+	const char *authority = NULL;
+
+	if (endpoint == NULL)
+		return false;
+
+	if (pg_strncasecmp(endpoint, HTTPS_URL_PREFIX, strlen(HTTPS_URL_PREFIX)) == 0)
+		authority = endpoint + strlen(HTTPS_URL_PREFIX);
+	else if (pg_strncasecmp(endpoint, HTTP_URL_PREFIX, strlen(HTTP_URL_PREFIX)) == 0)
+		authority = endpoint + strlen(HTTP_URL_PREFIX);
+	else
+		return false;
+
+	size_t		hostLen = 0;
+
+	while (isalnum((unsigned char) authority[hostLen]) ||
+		   authority[hostLen] == '.' || authority[hostLen] == '-')
+		hostLen++;
+
+	const char *rest = authority + hostLen;
+
+	if (*rest == ':')
+	{
+		rest++;
+		if (!isdigit((unsigned char) *rest))
+			return false;
+		while (isdigit((unsigned char) *rest))
+			rest++;
+	}
+
+	if (hostLen == 0 || (*rest != '\0' && *rest != '/'))
+		return false;
+
+	return IsAllowedAzureHost(authority, hostLen);
 }
 
 

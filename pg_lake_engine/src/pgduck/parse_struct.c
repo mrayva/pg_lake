@@ -37,6 +37,7 @@
 #include "access/xlogutils.h"
 #include "catalog/pg_type.h"
 #include "catalog/namespace.h"
+#include "common/pg_prng.h"
 #include "common/string.h"
 #include "commands/typecmds.h"
 #include "executor/spi.h"
@@ -208,8 +209,7 @@ ParseStructType(StructParserState * parse)
 							   parse->position)));
 
 	/* are we an array? */
-	myType->isArray =
-		parse->position[1] == '[' && parse->position[2] == ']';
+	myType->isArray = SkipArrayTypeSuffix(parse->position + 1) != NULL;
 
 	/*
 	 * Now that we got this close let's assign a base name; this is not
@@ -658,14 +658,12 @@ ParseDuckDBFieldType(char **sourceString, bool *isArray)
 	 * We must parse out as well whether this field type is a list or an
 	 * array. TODO: do we need to detect/parse dimensions here as well?
 	 */
+	const char *afterSuffix = SkipArrayTypeSuffix(parseInput);
 
-	if (parseInput[0] == '[' && parseInput[1] == ']')
-	{
-		*isArray = true;
-		parseInput += 2;
-	}
-	else
-		*isArray = false;
+	*isArray = afterSuffix != NULL;
+
+	if (afterSuffix != NULL)
+		parseInput = (char *) afterSuffix;
 
 	*sourceString = parseInput;
 	return ret;
@@ -743,6 +741,7 @@ FindOrCreatePGCompositeType(CompositeType * type)
 		int			ncols = list_length(type->cols);
 		Datum	   *nameDatums = palloc(sizeof(Datum) * ncols);
 		Datum	   *oidDatums = palloc(sizeof(Datum) * ncols);
+		Datum	   *typmodDatums = palloc(sizeof(Datum) * ncols);
 		ListCell   *lc;
 		int			i = 0;
 
@@ -761,28 +760,45 @@ FindOrCreatePGCompositeType(CompositeType * type)
 			nameDatums[i] = DirectFunctionCall1(namein,
 												CStringGetDatum(col->colName));
 			oidDatums[i] = ObjectIdGetDatum(col->colType);
+			typmodDatums[i] = Int32GetDatum(col->colTypeMod);
 			i++;
 		}
 
 		ArrayType  *nameArr = construct_array_builtin(nameDatums, ncols, NAMEOID);
 		ArrayType  *oidArr = construct_array_builtin(oidDatums, ncols, OIDOID);
+		ArrayType  *typmodArr = construct_array_builtin(typmodDatums, ncols, INT4OID);
 
+		/*
+		 * The typmods have to match too: a type made before they were kept
+		 * has numeric where the struct has decimal(10,2).
+		 */
 		const char *findTypeQuery =
 			"SELECT oid, typname, typarray FROM pg_type JOIN "
 			"(SELECT attrelid,"
 			"    array_agg(atttypid ORDER BY attnum) AS types,"
+			"    array_agg(atttypmod ORDER BY attnum) AS typmods,"
 			"    array_agg(attname ORDER BY attnum) AS names "
 			"    FROM pg_attribute "
 			"    WHERE attnum > 0 AND NOT attisdropped "
 			"    GROUP BY attrelid) atts "
 			"ON pg_type.typrelid = atts.attrelid AND "
-			"    atts.names = $1 AND atts.types = $2 "
-			"WHERE typnamespace :: regnamespace in "
-			"    ('pg_catalog','" STRUCT_TYPES_SCHEMA "') LIMIT 1";
+			"    atts.names = $1 AND atts.types = $2 AND atts.typmods = $4 "
+			"WHERE typnamespace = 'pg_catalog'::regnamespace OR "
+			"    (typnamespace = '" STRUCT_TYPES_SCHEMA "'::regnamespace AND "
+			"     typowner = $3) "
+			"ORDER BY typnamespace = 'pg_catalog'::regnamespace DESC LIMIT 1";
 
-		Oid			argTypes[2] = {NAMEARRAYOID, OIDARRAYOID};
-		Datum		argValues[2] = {PointerGetDatum(nameArr),
-		PointerGetDatum(oidArr)};
+		/*
+		 * Only reuse struct types owned by the current user. Any role can
+		 * create types in the struct types schema, and a column that depends
+		 * on a type owned by another role can be dropped by that role via
+		 * DROP TYPE .. CASCADE.
+		 */
+		Oid			argTypes[4] = {NAMEARRAYOID, OIDARRAYOID, OIDOID, INT4ARRAYOID};
+		Datum		argValues[4] = {PointerGetDatum(nameArr),
+			PointerGetDatum(oidArr),
+			ObjectIdGetDatum(GetUserId()),
+		PointerGetDatum(typmodArr)};
 
 		Oid			foundOid = InvalidOid;
 		Oid			foundArrayOid = InvalidOid;
@@ -790,7 +806,7 @@ FindOrCreatePGCompositeType(CompositeType * type)
 
 		SPI_START();
 
-		int			ret = SPI_execute_with_args(findTypeQuery, 2, argTypes,
+		int			ret = SPI_execute_with_args(findTypeQuery, 4, argTypes,
 												argValues, NULL, false, 1);
 
 		if (ret == SPI_OK_SELECT && SPI_processed >= 1)
@@ -890,12 +906,31 @@ CreatePGCompositeType(CompositeType * type)
 
 		newColNode->colname = pstrdup(compositeColumn->colName);
 		newColNode->typeName =
-			makeTypeNameFromOid(pg_type_tuple->oid, -1);
+			makeTypeNameFromOid(pg_type_tuple->oid, compositeColumn->colTypeMod);
 		newColNode->is_local = true;
 
 		coldeflist = lappend(coldeflist, newColNode);
 
 		ReleaseSysCache(tup);
+	}
+
+	/*
+	 * Type names are derived from the struct definition, so another role may
+	 * already own a type with the same name. Reuse is decided by ownership
+	 * rather than name, so pick a random suffix that another role cannot
+	 * create in advance.
+	 */
+	Oid			structNamespaceId = get_namespace_oid(STRUCT_TYPES_SCHEMA, false);
+	char	   *baseName = type->typeName;
+
+	while (OidIsValid(GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+									  CStringGetDatum(type->typeName),
+									  ObjectIdGetDatum(structNamespaceId))))
+	{
+		type->typeName = psprintf("%s_%08x", baseName,
+								  pg_prng_uint32(&pg_global_prng_state));
+		type->isFinalized = false;
+		FinalizeCompositeTypeName(type);
 	}
 
 	typevar = makeRangeVar(STRUCT_TYPES_SCHEMA, type->typeName, -1);

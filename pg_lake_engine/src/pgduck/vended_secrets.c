@@ -18,8 +18,8 @@
 /*
  * vended_secrets.c
  *
- * Manages DuckDB scoped secrets for vended S3 credentials from
- * Iceberg REST catalogs.  Secrets are pushed to pgduck_server via
+ * Manages DuckDB scoped secrets for vended credentials from Iceberg
+ * REST catalogs.  Secrets are pushed to pgduck_server via
  * CREATE OR REPLACE SECRET with a URL-scoped SCOPE, so DuckDB's
  * secret manager automatically selects the most specific match.
  */
@@ -49,6 +49,9 @@ typedef struct S3InheritedSettings
 	char	   *useSsl;
 }			S3InheritedSettings;
 
+/* The start of a vended secret's name: its database and server OIDs. */
+#define VENDED_SECRET_NAME_PREFIX "pglake_vended_%u_%u_"
+
 
 /*
  * GenerateVendedSecretName produces a deterministic name for a vended
@@ -69,7 +72,7 @@ GenerateVendedSecretName(Oid serverOid, const char *secretId)
 	uint64		keyHash = hash_bytes_extended((const unsigned char *) secretId,
 											  strlen(secretId), 0);
 
-	return psprintf("pglake_vended_%u_%u_%016llx",
+	return psprintf(VENDED_SECRET_NAME_PREFIX "%016llx",
 					MyDatabaseId, serverOid, (unsigned long long) keyHash);
 }
 
@@ -155,13 +158,12 @@ ExtractFieldFromSecretString(const char *secretString, const char *key)
  * been vended at all.  Vended secrets are excluded, since one of those
  * is likely this very secret from an earlier push.
  *
- * This is what lets a vended secret reach an S3-compatible store whose
- * catalog states only part of the connection: without it DuckDB falls
- * back to real-AWS defaults and the scan leaves the deployment
- * entirely.  What it cannot do is move a credential somewhere the
- * catalog did not point: the caller keeps every value the catalog
- * stated, so a secret in a namespace other tenants can write to can
- * only supply a setting nobody else has.
+ * This is what lets a vended secret reach an S3-compatible store: the
+ * catalog's endpoint is never used, so without it DuckDB falls back to
+ * real-AWS defaults and the scan leaves the deployment entirely.  It is
+ * safe to take the endpoint from here because non-vended secrets come
+ * only from whoever runs pgduck_server (its startup defaults and init
+ * file), not from a catalog or a database role.
  */
 static S3InheritedSettings
 LookupInheritedS3Settings(PGDuckConnection * conn, const char *s3Prefix)
@@ -214,12 +216,11 @@ LookupInheritedS3Settings(PGDuckConnection * conn, const char *s3Prefix)
 
 
 /*
- * AppendS3ConnectionSetting adds ", <keyword> '<value>'" to sql,
- * escaping the value for safe interpolation.
+ * AppendSecretSetting adds ", <keyword> '<value>'" to sql, escaping the
+ * value for safe interpolation.
  */
 static void
-AppendS3ConnectionSetting(StringInfo sql, const char *keyword,
-						  const char *value)
+AppendSecretSetting(StringInfo sql, const char *keyword, const char *value)
 {
 	char	   *escaped = EscapeSingleQuotes(value);
 
@@ -229,7 +230,7 @@ AppendS3ConnectionSetting(StringInfo sql, const char *keyword,
 
 
 /*
- * BuildCreateSecretSQL constructs the DuckDB SQL statement for
+ * BuildCreateS3SecretSQL constructs the DuckDB SQL statement for
  * creating or replacing a vended S3 secret.
  *
  * All values are treated as untrusted input and single-quote-escaped to
@@ -243,13 +244,15 @@ AppendS3ConnectionSetting(StringInfo sql, const char *keyword,
  * as unset.
  */
 static char *
-BuildCreateSecretSQL(const char *secretName,
-					 const VendedS3Secret * secret,
-					 const char *endpoint,
-					 const char *urlStyle,
-					 const char *useSsl)
+BuildCreateS3SecretSQL(const char *secretName,
+					   const VendedSecret * secret,
+					   const char *endpoint,
+					   const char *urlStyle,
+					   const char *useSsl)
 {
 	StringInfoData sql;
+
+	Assert(secret->accessKeyId != NULL && secret->secretAccessKey != NULL);
 
 	initStringInfo(&sql);
 
@@ -264,16 +267,16 @@ BuildCreateSecretSQL(const char *secretName,
 					 secretName, escapedKeyId, escapedSecret);
 
 	if (secret->sessionToken != NULL)
-		AppendS3ConnectionSetting(&sql, "SESSION_TOKEN", secret->sessionToken);
+		AppendSecretSetting(&sql, "SESSION_TOKEN", secret->sessionToken);
 
 	if (secret->region != NULL)
-		AppendS3ConnectionSetting(&sql, "REGION", secret->region);
+		AppendSecretSetting(&sql, "REGION", secret->region);
 
 	if (endpoint != NULL)
-		AppendS3ConnectionSetting(&sql, "ENDPOINT", endpoint);
+		AppendSecretSetting(&sql, "ENDPOINT", endpoint);
 
 	if (urlStyle != NULL)
-		AppendS3ConnectionSetting(&sql, "URL_STYLE", urlStyle);
+		AppendSecretSetting(&sql, "URL_STYLE", urlStyle);
 
 	if (useSsl != NULL)
 	{
@@ -290,7 +293,7 @@ BuildCreateSecretSQL(const char *secretName,
 	}
 
 	if (secret->scope != NULL)
-		AppendS3ConnectionSetting(&sql, "SCOPE", secret->scope);
+		AppendSecretSetting(&sql, "SCOPE", secret->scope);
 
 	appendStringInfoChar(&sql, ')');
 
@@ -302,47 +305,127 @@ BuildCreateSecretSQL(const char *secretName,
 
 
 /*
- * PushNamedVendedSecret resolves the S3 connection settings and creates
- * the vended secret under the given name.
+ * PushNamedS3Secret resolves the S3 connection settings and creates the
+ * vended secret under the given name.
  *
- * The catalog is the authority on where its own storage lives, so its
- * values are taken as given.  Each setting is resolved on its own,
- * though: a catalog that states an endpoint but not an addressing style
- * is the ordinary case for an S3-compatible store, and dropping the
- * URL_STYLE that the existing secret carries leaves DuckDB addressing
- * the bucket as a subdomain of a host that has no such name.
+ * Where the request goes -- the endpoint, and whether it uses SSL -- is
+ * always taken from the secret that already serves the prefix, never
+ * from the catalog.  Secrets live in one DuckDB instance shared by every
+ * database and role, and a vended secret wins over the static one by
+ * having a more specific scope, so an endpoint the catalog chose would
+ * move every session's requests under that scope, not just the ones for
+ * this catalog's table.  On AWS nothing is lost: the region-aware file
+ * system finds the right endpoint from the bucket.  A store elsewhere is
+ * reached by a static secret pointing at it, as without vending.
  *
- * Inheriting cannot redirect the credentials: an endpoint the catalog
- * stated is never overwritten, and SSL is already pinned by that
- * endpoint's scheme, so the fallback only fills in what nobody has
- * stated.  The query itself is skipped entirely when there is nothing
- * left to fill in.
+ * The addressing style is the catalog's to state, since it cannot send
+ * a request anywhere else, and is inherited when the catalog omits it.
  */
 static void
-PushNamedVendedSecret(PGDuckConnection * conn,
-					  const char *secretName,
-					  const VendedS3Secret * secret)
+PushNamedS3Secret(PGDuckConnection * conn,
+				  const char *secretName,
+				  const VendedSecret * secret)
 {
-	const char *endpoint = secret->endpoint;
-	const char *urlStyle = secret->urlStyle;
-	const char *useSsl = secret->useSsl;
+	S3InheritedSettings inherited =
+		LookupInheritedS3Settings(conn, secret->scope);
+	const char *urlStyle = secret->urlStyle != NULL ?
+		secret->urlStyle : inherited.urlStyle;
 
-	if (endpoint == NULL || urlStyle == NULL || useSsl == NULL)
-	{
-		S3InheritedSettings inherited =
-			LookupInheritedS3Settings(conn, secret->scope);
+	char	   *sql = BuildCreateS3SecretSQL(secretName, secret,
+											 inherited.endpoint, urlStyle,
+											 inherited.useSsl);
 
-		if (endpoint == NULL)
-			endpoint = inherited.endpoint;
-		if (urlStyle == NULL)
-			urlStyle = inherited.urlStyle;
-		if (useSsl == NULL)
-			useSsl = inherited.useSsl;
-	}
+	PGresult   *result = ExecuteQueryOnPGDuckConnection(conn, sql);
 
-	char	   *sql = BuildCreateSecretSQL(secretName, secret,
-										   endpoint, urlStyle, useSsl);
+	CheckPGDuckResult(conn, result);
+	PQclear(result);
 
+	pfree(sql);
+}
+
+
+/*
+ * AppendConnectionStringField adds "<field>=<value>" to an Azure
+ * connection string, skipping a NULL value.
+ *
+ * The value comes from the catalog, and the Azure SDK splits a
+ * connection string at ';', so a value containing one would add a field
+ * of its own -- a BlobEndpoint of its choosing, say, which would send
+ * the SAS token to that host.  Refuse it rather than escape it: the SDK
+ * has no escape for ';'.  The value itself stays out of the error, since
+ * it may be the token.
+ */
+static void
+AppendConnectionStringField(StringInfo connectionString, const char *field,
+							const char *value)
+{
+	if (value == NULL)
+		return;
+
+	if (strchr(value, ';') != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("vended Azure credential has a %s containing \";\"",
+						field)));
+
+	appendStringInfo(connectionString, "%s%s=%s",
+					 connectionString->len > 0 ? ";" : "", field, value);
+}
+
+
+/*
+ * BuildCreateAzureSecretSQL constructs the DuckDB SQL statement for
+ * creating or replacing a vended Azure secret.  DuckDB's Azure secret
+ * has no SAS parameter, but passes CONNECTION_STRING to the Azure SDK,
+ * which accepts SharedAccessSignature there.  AccountName is required
+ * whenever a URL names its account, since DuckDB checks the two agree.
+ */
+static char *
+BuildCreateAzureSecretSQL(const char *secretName, const VendedSecret * secret)
+{
+	StringInfoData connectionString;
+	StringInfoData sql;
+
+	Assert(secret->accountName != NULL && secret->sasToken != NULL);
+
+	initStringInfo(&connectionString);
+	AppendConnectionStringField(&connectionString, "AccountName",
+								secret->accountName);
+	AppendConnectionStringField(&connectionString, "BlobEndpoint",
+								secret->blobEndpoint);
+	AppendConnectionStringField(&connectionString, "DfsEndpoint",
+								secret->dfsEndpoint);
+	AppendConnectionStringField(&connectionString, "SharedAccessSignature",
+								secret->sasToken);
+
+	initStringInfo(&sql);
+	appendStringInfo(&sql, "CREATE OR REPLACE SECRET \"%s\" (TYPE AZURE",
+					 secretName);
+	AppendSecretSetting(&sql, "CONNECTION_STRING", connectionString.data);
+
+	if (secret->scope != NULL)
+		AppendSecretSetting(&sql, "SCOPE", secret->scope);
+
+	appendStringInfoChar(&sql, ')');
+
+	pfree(connectionString.data);
+
+	return sql.data;
+}
+
+
+/*
+ * PushNamedAzureSecret creates the vended Azure secret under the given
+ * name.  Unlike an S3 secret it inherits nothing from the secret already
+ * covering the scope, since DuckDB redacts an Azure secret's connection
+ * string.
+ */
+static void
+PushNamedAzureSecret(PGDuckConnection * conn,
+					 const char *secretName,
+					 const VendedSecret * secret)
+{
+	char	   *sql = BuildCreateAzureSecretSQL(secretName, secret);
 	PGresult   *result = ExecuteQueryOnPGDuckConnection(conn, sql);
 
 	CheckPGDuckResult(conn, result);
@@ -367,25 +450,30 @@ PushNamedVendedSecret(PGDuckConnection * conn,
  */
 void
 PushVendedSecretToPGDuck(PGDuckConnection * conn,
-						 const VendedS3Secret * secret)
+						 const VendedSecret * secret)
 {
 	char	   *secretName = GenerateVendedSecretName(secret->serverOid,
 													  secret->secretId);
 
 	elog(DEBUG2, "pushing vended secret \"%s\" to pgduck_server", secretName);
 
-	PushNamedVendedSecret(conn, secretName, secret);
+	if (secret->provider == VENDED_STORAGE_AZURE)
+		PushNamedAzureSecret(conn, secretName, secret);
+	else
+		PushNamedS3Secret(conn, secretName, secret);
 
 	pfree(secretName);
 }
 
 
-void
-DropVendedSecretFromPGDuck(PGDuckConnection * conn,
-						   Oid serverOid, const char *secretId)
+/*
+ * DropNamedSecret removes one secret from pgduck_server, if it exists.
+ */
+static void
+DropNamedSecret(PGDuckConnection * conn, const char *secretName)
 {
-	char	   *secretName = GenerateVendedSecretName(serverOid, secretId);
-	char	   *sql = psprintf("DROP SECRET IF EXISTS \"%s\"", secretName);
+	char	   *sql = psprintf("DROP SECRET IF EXISTS %s",
+							   quote_identifier(secretName));
 
 	elog(DEBUG2, "dropping vended secret \"%s\" from pgduck_server",
 		 secretName);
@@ -396,5 +484,134 @@ DropVendedSecretFromPGDuck(PGDuckConnection * conn,
 	PQclear(result);
 
 	pfree(sql);
+}
+
+
+void
+DropVendedSecretFromPGDuck(PGDuckConnection * conn,
+						   Oid serverOid, const char *secretId)
+{
+	char	   *secretName = GenerateVendedSecretName(serverOid, secretId);
+
+	DropNamedSecret(conn, secretName);
 	pfree(secretName);
+}
+
+
+/*
+ * DropVendedSecretsUnderScopeFromPGDuck looks the secrets up in
+ * duckdb_secrets() rather than naming them, since neither the principal
+ * nor the scope a secret another backend pushed was named after is known
+ * here.  Only the name prefix ties a secret to its database and server.
+ */
+List *
+DropVendedSecretsUnderScopeFromPGDuck(PGDuckConnection * conn, Oid serverOid,
+									  const char *scopePrefix)
+{
+	List	   *names = NIL;
+
+	/* An empty prefix would cover every secret of the server. */
+	if (scopePrefix == NULL || scopePrefix[0] == '\0')
+		return NIL;
+
+	char	   *namePrefix = psprintf(VENDED_SECRET_NAME_PREFIX, MyDatabaseId,
+									  serverOid);
+	char	   *escapedScope = EscapeSingleQuotes(scopePrefix);
+	char	   *query =
+		psprintf("SELECT DISTINCT name FROM ("
+				 "SELECT name, unnest(scope) AS prefix "
+				 "FROM duckdb_secrets() "
+				 "WHERE starts_with(name, '%s')) s "
+				 "WHERE starts_with(prefix, '%s')",
+				 namePrefix, escapedScope);
+
+	PGresult   *result = ExecuteQueryOnPGDuckConnection(conn, query);
+
+	PG_TRY();
+	{
+		ThrowIfPGDuckResultHasError(conn, result);
+
+		for (int row = 0; row < PQntuples(result); row++)
+			names = lappend(names, pstrdup(PQgetvalue(result, row, 0)));
+	}
+	PG_FINALLY();
+	{
+		PQclear(result);
+	}
+	PG_END_TRY();
+
+	ListCell   *nameCell;
+
+	foreach(nameCell, names)
+		DropNamedSecret(conn, lfirst(nameCell));
+
+	pfree(query);
+	pfree(escapedScope);
+	pfree(namePrefix);
+
+	return names;
+}
+
+
+void
+EvictCachedFilesUnderScopeFromPGDuck(PGDuckConnection * conn,
+									 const char *scopePrefix)
+{
+	List	   *urls = NIL;
+
+	/* An empty prefix would cover the whole cache. */
+	if (scopePrefix == NULL || scopePrefix[0] == '\0')
+		return;
+
+	char	   *escapedScope = EscapeSingleQuotes(scopePrefix);
+	char	   *query =
+		psprintf("SELECT url FROM pg_lake_list_cache() "
+				 "WHERE starts_with(url, '%s')",
+				 escapedScope);
+
+	PGresult   *result = ExecuteQueryOnPGDuckConnection(conn, query);
+
+	PG_TRY();
+	{
+		/* the cache-manager worker recognizes a disabled cache the same way */
+		bool		cachingDisabled =
+			PQresultStatus(result) != PGRES_TUPLES_OK &&
+			strstr(PQresultErrorMessage(result),
+				   "caching is currently disabled") != NULL;
+
+		if (!cachingDisabled)
+		{
+			ThrowIfPGDuckResultHasError(conn, result);
+
+			for (int row = 0; row < PQntuples(result); row++)
+				urls = lappend(urls, pstrdup(PQgetvalue(result, row, 0)));
+		}
+	}
+	PG_FINALLY();
+	{
+		PQclear(result);
+	}
+	PG_END_TRY();
+
+	ListCell   *urlCell;
+
+	foreach(urlCell, urls)
+	{
+		char	   *escapedUrl = EscapeSingleQuotes(lfirst(urlCell));
+		char	   *sql = psprintf("SELECT removed FROM pg_lake_uncache_file('%s')",
+								   escapedUrl);
+		PGresult   *uncacheResult = ExecuteQueryOnPGDuckConnection(conn, sql);
+
+		CheckPGDuckResult(conn, uncacheResult);
+		PQclear(uncacheResult);
+
+		pfree(sql);
+		pfree(escapedUrl);
+	}
+
+	elog(DEBUG2, "evicted %d cached files under \"%s\" from pgduck_server",
+		 list_length(urls), scopePrefix);
+
+	pfree(query);
+	pfree(escapedScope);
 }

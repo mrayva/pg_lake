@@ -51,7 +51,8 @@ PG_FUNCTION_INFO_V1(find_unreferenced_files_via_snapshot_ids);
 
 
 static void IcebergMetadataAddAllReferencedFiles(char *metadataPath, HTAB *fileHash);
-static void IcebergSnapshotAddAllReferencedFiles(IcebergSnapshot * snapshot, HTAB *fileHash);
+static void IcebergSnapshotAddAllReferencedFiles(IcebergSnapshot * snapshot, HTAB *fileHash,
+												 bool skipDataFiles);
 static List *FindUnreferencedFiles(List *prevMetadataList, char *currentMetadataPath);
 static IcebergSnapshot * GetIcebergSnapshotsViaSnapshotIdList(IcebergTableMetadata * metadata, List *snapshotIdList);
 
@@ -113,17 +114,20 @@ find_all_referenced_files_via_snapshot_ids(PG_FUNCTION_ARGS)
 	Oid			relationId = PG_GETARG_OID(0);
 	ArrayType  *snapshotIds = PG_GETARG_ARRAYTYPE_P(1);
 
+	char	   *currentMetadataPath = GetIcebergMetadataLocation(relationId, false);
+
 	/*
 	 * Reading the metadata and manifests below goes through object storage,
 	 * so a REST-catalog table that is only reachable with vended credentials
-	 * needs them resolved first.  No-op for every other kind of table.
+	 * needs them resolved first, after the catalog lookup above has said
+	 * whether it still vends them.  No-op for every other kind of table.
 	 */
 	EnsureStorageCredentialsForRelation(relationId);
 
 	HTAB	   *fileHash = CreateFilesHash();
 
-	char	   *currentMetadataPath = GetIcebergMetadataLocation(relationId, false);
-	IcebergTableMetadata *metadata = ReadIcebergTableMetadata(currentMetadataPath);
+	IcebergTableMetadata *metadata =
+		ReadIcebergTableMetadataForRelation(relationId, currentMetadataPath);
 
 	ListCell   *snapshotIdCell = NULL;
 	List	   *snapshotIdList = Int64ArrayToList(snapshotIds);
@@ -133,7 +137,7 @@ find_all_referenced_files_via_snapshot_ids(PG_FUNCTION_ARGS)
 		int64	   *snapshotId = (int64 *) lfirst(snapshotIdCell);
 		IcebergSnapshot *snapshot = GetIcebergSnapshotViaId(metadata, *snapshotId);
 
-		IcebergSnapshotAddAllReferencedFiles(snapshot, fileHash);
+		IcebergSnapshotAddAllReferencedFiles(snapshot, fileHash, false);
 	}
 
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
@@ -215,17 +219,20 @@ find_unreferenced_files_via_snapshot_ids(PG_FUNCTION_ARGS)
 	List	   *prevSnapshotIdList = Int64ArrayToList(prevSnapshotIds);
 	List	   *currentSnapshotIdList = Int64ArrayToList(currentSnapshotIds);
 
+	char	   *currentMetadataPath = GetIcebergMetadataLocation(relationId, false);
+
 	/* see find_all_referenced_files_via_snapshot_ids */
 	EnsureStorageCredentialsForRelation(relationId);
 
-	char	   *currentMetadataPath = GetIcebergMetadataLocation(relationId, false);
-	IcebergTableMetadata *metadata = ReadIcebergTableMetadata(currentMetadataPath);
+	IcebergTableMetadata *metadata =
+		ReadIcebergTableMetadataForRelation(relationId, currentMetadataPath);
 
 	IcebergSnapshot *prevSnapshots = GetIcebergSnapshotsViaSnapshotIdList(metadata, prevSnapshotIdList);
 	IcebergSnapshot *currentSnapshots = GetIcebergSnapshotsViaSnapshotIdList(metadata, currentSnapshotIdList);
 
 	List	   *unreferencedFiles = FindUnreferencedFilesForSnapshots(prevSnapshots, list_length(prevSnapshotIdList),
-																	  currentSnapshots, list_length(currentSnapshotIdList));
+																	  currentSnapshots, list_length(currentSnapshotIdList),
+																	  false);
 
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
@@ -314,10 +321,18 @@ FindUnreferencedFiles(List *prevMetadataList, char *currentMetadataPath)
 /*
 * Similar to FindUnreferencedFiles, but this function takes two lists of
 * snapshot ids instead of metadata paths.
+*
+* When skipDataFiles is true the enumeration only collects manifest lists and
+* manifest paths, not the data files inside each manifest.  Use this when the
+* caller already knows no data files were removed (append-only commit): the
+* data file set in currentSnapshots is then a strict superset of prevSnapshots,
+* so the diff would be empty, but the manifest list and individual manifests of
+* the expired snapshots may still be unreferenced and need to be queued.
 */
 List *
 FindUnreferencedFilesForSnapshots(IcebergSnapshot * prevSnapshots, int prevSnapshotCount,
-								  IcebergSnapshot * currentSnapshots, int currentSnapshotCount)
+								  IcebergSnapshot * currentSnapshots, int currentSnapshotCount,
+								  bool skipDataFiles)
 {
 	HTAB	   *prevReferencedFileHash = CreateFilesHash();
 
@@ -327,7 +342,7 @@ FindUnreferencedFilesForSnapshots(IcebergSnapshot * prevSnapshots, int prevSnaps
 	{
 		IcebergSnapshot *snapshot = &prevSnapshots[snapshotIndex];
 
-		IcebergSnapshotAddAllReferencedFiles(snapshot, prevReferencedFileHash);
+		IcebergSnapshotAddAllReferencedFiles(snapshot, prevReferencedFileHash, skipDataFiles);
 	}
 
 	HTAB	   *currentReferencedFileHash = CreateFilesHash();
@@ -336,7 +351,7 @@ FindUnreferencedFilesForSnapshots(IcebergSnapshot * prevSnapshots, int prevSnaps
 	{
 		IcebergSnapshot *snapshot = &currentSnapshots[snapshotIndex];
 
-		IcebergSnapshotAddAllReferencedFiles(snapshot, currentReferencedFileHash);
+		IcebergSnapshotAddAllReferencedFiles(snapshot, currentReferencedFileHash, skipDataFiles);
 	}
 
 	return FindUnreferencedFilesAmongHTABs(prevReferencedFileHash, currentReferencedFileHash);
@@ -434,7 +449,7 @@ IcebergMetadataAddAllReferencedFiles(char *metadataPath, HTAB *fileHash)
 	{
 		IcebergSnapshot *snapshot = &metadata->snapshots[snapshotIndex];
 
-		IcebergSnapshotAddAllReferencedFiles(snapshot, fileHash);
+		IcebergSnapshotAddAllReferencedFiles(snapshot, fileHash, false);
 	}
 }
 
@@ -442,9 +457,13 @@ IcebergMetadataAddAllReferencedFiles(char *metadataPath, HTAB *fileHash)
 /*
 * IcebergSnapshotAddAllReferencedFiles adds all the files that are referenced
 * in the snapshot to the hash table.
+*
+* When skipDataFiles is true the walk collects only the manifest list and the
+* manifest paths, without reading the data file entries inside each manifest.
 */
 static void
-IcebergSnapshotAddAllReferencedFiles(IcebergSnapshot * snapshot, HTAB *fileHash)
+IcebergSnapshotAddAllReferencedFiles(IcebergSnapshot * snapshot, HTAB *fileHash,
+									 bool skipDataFiles)
 {
 	bool		fileAlreadyExists = AppendFileToHash(snapshot->manifest_list, fileHash);
 
@@ -457,15 +476,27 @@ IcebergSnapshotAddAllReferencedFiles(IcebergSnapshot * snapshot, HTAB *fileHash)
 		return;
 	}
 
+	/* add all the manifest files */
+	List	   *manifests = FetchManifestsFromSnapshot(snapshot, NULL);
+	ListCell   *manifestCell = NULL;
+
+	if (skipDataFiles)
+	{
+		foreach(manifestCell, manifests)
+		{
+			IcebergManifest *manifest = lfirst(manifestCell);
+
+			AppendFileToHash(manifest->manifest_path, fileHash);
+		}
+
+		return;
+	}
+
 	/* avoid keeping avro contents allocated */
 	MemoryContext manifestDataFileFetchContext =
 		AllocSetContextCreate(CurrentMemoryContext,
 							  "FetchDataFilesFromManifest for IcebergSnapshotAddAllReferencedFiles",
 							  ALLOCSET_DEFAULT_SIZES);
-
-	/* add all the manifest files */
-	List	   *manifests = FetchManifestsFromSnapshot(snapshot, NULL);
-	ListCell   *manifestCell = NULL;
 
 	foreach(manifestCell, manifests)
 	{
@@ -483,8 +514,13 @@ IcebergSnapshotAddAllReferencedFiles(IcebergSnapshot * snapshot, HTAB *fileHash)
 
 		MemoryContext oldContext = MemoryContextSwitchTo(manifestDataFileFetchContext);
 
-		List	   *manifestDataFiles = FetchDataFilesFromManifest(manifest, NULL, IsManifestEntryStatusScannable, NULL);
-		ListCell   *dataFileCell = NULL;
+		/* tests attach here to check that expiry skips data file enumeration */
+		INJECTION_POINT_COMPAT("expiry-fetch-data-files-from-manifest");
+
+		bool		pathOnly = true;
+		List	   *dataFilePaths = FetchDataFilesFromManifest(manifest, pathOnly,
+															   IsManifestEntryStatusScannable, NULL);
+		ListCell   *dataFilePathCell = NULL;
 
 		/*
 		 * Add the paths from our own context: AppendFileToHash copies each
@@ -493,11 +529,11 @@ IcebergSnapshotAddAllReferencedFiles(IcebergSnapshot * snapshot, HTAB *fileHash)
 		 */
 		MemoryContextSwitchTo(oldContext);
 
-		foreach(dataFileCell, manifestDataFiles)
+		foreach(dataFilePathCell, dataFilePaths)
 		{
-			DataFile   *dataFile = lfirst(dataFileCell);
+			char	   *dataFilePath = lfirst(dataFilePathCell);
 
-			AppendFileToHash(dataFile->file_path, fileHash);
+			AppendFileToHash(dataFilePath, fileHash);
 		}
 
 		MemoryContextReset(manifestDataFileFetchContext);

@@ -349,7 +349,30 @@ FileCacheManager::CacheFileInternal(ClientContext &context, string url, bool for
 	 * and cleaning up here would only duplicate that.
 	 */
 	string stagingCacheFilePath = finalCacheFilePath + STAGING_SUFFIX;
-	int64_t size = FileUtils::CopyFile(context, sourceUrl, stagingCacheFilePath);
+	int64_t size;
+
+	try
+	{
+		size = FileUtils::CopyFile(context, sourceUrl, stagingCacheFilePath);
+	}
+	catch (std::exception &ex)
+	{
+		/*
+		 * Pruning after a concurrent removal from the same directory can remove
+		 * the directory before CopyFile creates the staging file in it, so
+		 * recreate it and try once more.
+		 */
+		LocalFileSystem localFileSystem;
+
+		if (localFileSystem.DirectoryExists(cacheFileDir) ||
+			!FileUtils::EnsureLocalDirectoryExists(context, cacheFileDir))
+			throw;
+
+		PGDUCK_SERVER_DEBUG("cache directory %s was removed concurrently, retrying",
+							cacheFileDir.c_str());
+
+		size = FileUtils::CopyFile(context, sourceUrl, stagingCacheFilePath);
+	}
 
 	/* completed copy successfully, do an atomic rename */
 	file_system.MoveFile(stagingCacheFilePath, finalCacheFilePath);
@@ -395,9 +418,16 @@ FileCacheManager::ErrorIfPathHasGlob(ClientContext &context, string url)
 /*
  * RemoveCacheFile removes the given URL from the cache, and returns whether
  * it existed.
+ *
+ * We also remove the directories that the removal left empty, and report how
+ * many through prunedDirectories if the caller asks. Otherwise every removal
+ * outside of cache management, such as an explicit uncache or deleting the
+ * remote file, would leave its directories behind, and they would accumulate
+ * until the cache file system runs out of inodes or space.
  */
 FileCacheManager::CacheRemoveStatus
-FileCacheManager::RemoveCacheFile(ClientContext &context, string url, bool waitForLock)
+FileCacheManager::RemoveCacheFile(ClientContext &context, string url, bool waitForLock,
+								  int64_t *prunedDirectories)
 {
 	FileOpener *opener = context.client_data->file_opener.get();
 
@@ -435,6 +465,13 @@ FileCacheManager::RemoveCacheFile(ClientContext &context, string url, bool waitF
 		* metadata view underneath it.
 		*/
 		parquetMetadataCache.Delete(url);
+
+		int64_t pruned =
+			PruneEmptyCacheDirectory(cacheDir,
+									 FileUtils::ExtractDirName(finalCacheFilePath));
+
+		if (prunedDirectories != nullptr)
+			*prunedDirectories = pruned;
 	}
 
 	return status;
@@ -595,11 +632,12 @@ CountCacheActions(const vector<CacheAction> &actions)
  * the cache start failing. We therefore also evict when the number of
  * available inodes drops below pg_lake_min_free_cache_inodes, which is derived
  * from the cache file system when set to AUTO (the default), and switched off
- * by 0.
+ * by 0. Once that floor is breached, we evict toward the higher purgeTarget
+ * described on InodeBudget, not just back to the floor.
  *
  * We only evict for inodes when the cache itself holds enough of them to get
- * back above the floor, since the file system is usually shared and we cannot
- * fix somebody else's inode use by emptying our cache.
+ * back above the target, since the file system is usually shared and we
+ * cannot fix somebody else's inode use by emptying our cache.
  */
 vector<CacheAction>
 FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
@@ -689,6 +727,16 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 					.action = SKIPPED_CONCURRENT_MODIFY
 				});
 			}
+			else
+			{
+				/*
+				 * Staging files orphaned by a crash leave directories behind
+				 * too. We have not measured inode usage yet, so the inodes we
+				 * get back here need no accounting.
+				 */
+				PruneEmptyCacheDirectory(cacheDir,
+										 FileUtils::ExtractDirName(cachedFilePath.path));
+			}
 
 			continue;
 		}
@@ -726,8 +774,7 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 	InodeBudget inodes =
 		GetInodeBudget(context, file_system, cacheDir, cacheFiles);
 
-	int64_t inodesNeeded = inodes.Deficit();
-	bool inodePressure = inodesNeeded > 0;
+	bool inodePressure = inodes.Deficit() > 0;
 
 	/*
 	 * The cache normally shares a file system with other things, so the inodes
@@ -737,6 +784,7 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 	 * inodes when our own cache files can close the gap, and otherwise leave
 	 * the cache alone and stop adding to it.
 	 */
+	int64_t inodesNeeded = inodes.PurgeDeficit();
 	bool canRelieveInodePressure =
 		inodePressure && inodes.evictableFiles >= inodesNeeded;
 	bool skipDownloads = inodePressure && !canRelieveInodePressure;
@@ -769,11 +817,11 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 		 * We also keep applying the check we did before the loop, now against
 		 * what we have actually freed and what is left to evict, because an
 		 * eviction that loses the race for the cache file lock frees no inode: a
-		 * round that can no longer reach the floor stops rather than emptying the
-		 * cache on its way there. Pruning directories can free more than we count
-		 * here, which only makes us stop a little early.
+		 * round that can no longer reach the target stops rather than emptying
+		 * the cache on its way there. Pruning directories can free more than we
+		 * count here, which only makes us stop a little early.
 		 */
-		int64_t inodesStillNeeded = inodes.Deficit();
+		int64_t inodesStillNeeded = inodes.PurgeDeficit();
 		bool needInodes = canRelieveInodePressure && inodesStillNeeded > 0 &&
 			remainingEvictableFiles >= inodesStillNeeded;
 
@@ -792,9 +840,14 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 			bool waitForLock = false;
 			CacheActionType action = REMOVED;
 
-			/* remove the file to free up space */
+			/*
+			 * Remove the file to free up space. This also removes the
+			 * directories it leaves empty, since directories hold inodes too.
+			 */
+			int64_t pruned = 0;
+
 			FileCacheManager::CacheRemoveStatus status =
-				RemoveCacheFile(context, cacheFile.url, waitForLock);
+				RemoveCacheFile(context, cacheFile.url, waitForLock, &pruned);
 			if (status == FileCacheManager::CacheRemoveStatus::LOCK_NOT_ACQUIRED)
 			{
 				action = SKIPPED_CONCURRENT_MODIFY;
@@ -802,18 +855,6 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 			else
 			{
 				totalCacheSize -= cacheFile.fileSize;
-
-				/*
-				 * Directories also hold inodes, so reclaim the ones that no
-				 * longer have any cache files in them. We do this regardless of
-				 * why we are evicting, since a cache that saw many prefixes
-				 * would otherwise keep holding those inodes until it does run
-				 * low on them.
-				 */
-				int64_t pruned =
-					PruneEmptyCacheDirectory(cacheDir,
-											 FileUtils::ExtractDirName(cacheFile.cacheFilePath));
-
 				prunedDirectories += pruned;
 
 				/* removing the file freed up its inode, plus any directories */

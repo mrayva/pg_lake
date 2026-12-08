@@ -49,12 +49,14 @@ extern int	OrphanedFileRetentionPeriod;
 extern int	VacuumFileRemoveMaxRetries;
 extern int	VacuumFileRemoveRetryInterval;
 
-extern PGDLLEXPORT List *GetDeletionQueueRecords(Oid relationId, bool isFull, int maxRecords);
+extern PGDLLEXPORT List *GetDeletionQueueRecords(List *relationIdList, bool isFull, int maxRecords);
 extern PGDLLEXPORT bool RemoveDeletionQueueRecords(List *deletionQueueRecords, bool isVerbose,
 												   int *filesRemoved);
 extern PGDLLEXPORT void InsertDeletionQueueRecord(char *path, Oid relationId, TimestampTz deleteAfterTime);
 extern PGDLLEXPORT void InsertPrefixDeletionRecord(char *path, TimestampTz orphanedAt);
 extern PGDLLEXPORT void InsertMetadataResolveRecord(char *metadataPath, Oid relationId,
 													TimestampTz orphanedAt);
+extern PGDLLEXPORT void RequeueFailedRemovals(List *paths, bool isPrefix);
+extern PGDLLEXPORT void ClearDeletionQueue(void);
 extern PGDLLEXPORT void InsertDeletionQueueRecordExtended(char *path, Oid relationId, TimestampTz orphanedAt,
 														  bool isPrefix, bool resolveMetadata);

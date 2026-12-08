@@ -26,9 +26,11 @@
 #include "pg_lake/util/rel_utils.h"
 #include "pg_lake/parquet/field.h"
 #include "pg_lake/iceberg/api/snapshot.h"
+#include "pg_lake/pgduck/vended_secrets.h"
 
 #define REST_CATALOG_AUTH_TYPE_OAUTH2 (0)
 #define REST_CATALOG_AUTH_TYPE_HORIZON (1)
+#define REST_CATALOG_AUTH_TYPE_NONE (2)
 
 extern PGDLLEXPORT char *RestCatalogHost;
 extern char *RestCatalogOauthHostPath;
@@ -38,27 +40,54 @@ extern char *RestCatalogScope;
 extern int	RestCatalogAuthType;
 extern bool RestCatalogEnableVendedCredentials;
 
+/*
+ * What a request to a REST catalog is for, as reported in the catalog error
+ * log (see catalog_log.h).
+ */
+typedef enum RestCatalogOp
+{
+	REST_CATALOG_OP_CONFIG,
+	REST_CATALOG_OP_TOKEN,
+	REST_CATALOG_OP_LIST_NAMESPACES,
+	REST_CATALOG_OP_GET_NAMESPACE,
+	REST_CATALOG_OP_CREATE_NAMESPACE,
+	REST_CATALOG_OP_LOAD_TABLE,
+	REST_CATALOG_OP_CREATE_TABLE,
+	REST_CATALOG_OP_PUBLISH_CREATE_TABLE,
+	REST_CATALOG_OP_PUBLISH_DROP_TABLE,
+	REST_CATALOG_OP_PUBLISH_COMMIT,
+	REST_CATALOG_OP_COUNT
+}			RestCatalogOp;
+
 
 /*
  * Temporary storage credentials received from an Iceberg REST catalog
  * via the X-Iceberg-Access-Delegation: vended-credentials mechanism.
  *
- * These credentials are scoped to a specific S3 prefix (typically a
- * table's data directory) and have a limited lifetime.
+ * These credentials are scoped to a specific storage prefix (typically a
+ * table's data directory) and have a limited lifetime.  Only the fields
+ * of provider are set.
  */
 typedef struct VendedCredentials
 {
+	VendedStorageProvider provider;
+
+	/* S3 */
 	char	   *accessKeyId;	/* s3.access-key-id */
 	char	   *secretAccessKey;	/* s3.secret-access-key */
 	char	   *sessionToken;	/* s3.session-token (may be NULL for non-STS
 								 * creds) */
 	char	   *region;			/* client.region / s3.region (may be NULL) */
-	char	   *endpoint;		/* s3.endpoint, scheme stripped (may be NULL) */
 	char	   *urlStyle;		/* "path"/"vhost" from s3.path-style-access
 								 * (may be NULL) */
-	char	   *useSsl;			/* "true"/"false" from the s3.endpoint scheme
-								 * (may be NULL) */
-	char	   *scope;			/* S3 prefix these creds are scoped to (the
+
+	/* Azure */
+	char	   *accountName;	/* storage account the SAS token is for */
+	char	   *sasToken;		/* adls.sas-token.<host|account> */
+	char	   *blobEndpoint;	/* may be NULL: public cloud for accountName */
+	char	   *dfsEndpoint;	/* may be NULL: public cloud for accountName */
+
+	char	   *scope;			/* prefix these creds are scoped to (the
 								 * table's storage location; may be NULL) */
 	Oid			serverOid;		/* the iceberg_catalog server these came from */
 	TimestampTz fetchedAt;		/* when credentials were obtained */
@@ -92,6 +121,13 @@ typedef struct RestCatalogLoadTableResult
 	 * files and the metadata directory.
 	 */
 	List	   *vendedCredentials;
+
+	/*
+	 * The table's base directory, the scope of a credential vended for the
+	 * whole table; set when credentials were requested, NULL when the
+	 * response yields none.
+	 */
+	char	   *tableRoot;
 }			RestCatalogLoadTableResult;
 
 
@@ -133,6 +169,8 @@ typedef struct RestCatalogOptions
 	char	   *scope;
 	char	   *locationPrefix;
 	char	   *catalogName;	/* REST API catalog prefix; defaults to dbname */
+	char	   *warehouse;		/* sent as ?warehouse= on GET /v1/config, or
+								 * NULL to send no query string */
 	int			authType;
 	bool		enableVendedCredentials;
 	bool		isBuiltin;		/* the extension-owned built-in server, whose
@@ -358,6 +396,11 @@ void		ApplyUserMappingOptionsList(RestCatalogOptions * opts, List *options, Oid 
 List	   *LookupUserMappingOptionsByOid(Oid umOid, Oid *serverOidOut);
 bool		RestCatalogAuthProviderIsRegistered(void);
 char	   *GetRestCatalogAuthorization(RestCatalogOptions * opts, bool forceRefreshToken);
+void		AssignRestCatalogClientId(const char *newval, void *extra);
+void		AssignRestCatalogClientSecret(const char *newval, void *extra);
+void		AssignRestCatalogOauthHostPath(const char *newval, void *extra);
+void		AssignRestCatalogScope(const char *newval, void *extra);
+void		AssignRestCatalogAuthType(int newval, void *extra);
 List	   *GetHeadersWithAuth(RestCatalogOptions * opts);
 char	   *JsonbGetStringByPath(const char *jsonb_text, int nkeys,...);
 char	   *JsonbGetOptionalStringByPath(const char *jsonb_text, int nkeys,...);
@@ -376,14 +419,23 @@ typedef struct JsonbArrayElement
 
 Jsonb	   *JsonbGetObject(Jsonb *jb, const char *key);
 
+List	   *JsonbObjectKeys(Jsonb *jb, const char *mapKey);
+
 List	   *JsonbGetArrayElementObjects(Jsonb *jb, const char *arrayKey,
 										const char *objectKey,
 										const char *elementStringKey);
 
-extern PGDLLEXPORT void RegisterNamespaceToRestCatalog(RestCatalogOptions * opts, const char *catalogName, const char *namespaceName);
-extern PGDLLEXPORT void StartStageRestCatalogIcebergTableCreate(Oid relationId);
-extern PGDLLEXPORT char *FinishStageRestCatalogIcebergTableCreateRestRequest(Oid relationId, DataFileSchema * dataFileSchema, List *partitionSpecs);
-extern PGDLLEXPORT void ErrorIfRestNamespaceDoesNotExist(RestCatalogOptions * opts, const char *catalogName, const char *namespaceName);
+extern PGDLLEXPORT char *RegisterNamespaceToRestCatalog(RestCatalogOptions * opts, const char *catalogName, const char *namespaceName);
+typedef struct RestCatalogStagedTable
+{
+	char	   *uuid;
+	char	   *location;
+}			RestCatalogStagedTable;
+
+extern PGDLLEXPORT RestCatalogStagedTable StartStageRestCatalogIcebergTableCreate(Oid relationId, DataFileSchema * dataFileSchema, const char *requestedLocation);
+extern PGDLLEXPORT char *FinishStageRestCatalogIcebergTableCreateRestRequest(Oid relationId, DataFileSchema * dataFileSchema, List *partitionSpecs, const char *stagedUuid);
+extern PGDLLEXPORT RestCatalogLoadTableResult ResolveReadOnlyRestCatalogTable(RestCatalogOptions * opts, char **catalogName,
+																			  char **namespaceName, char **tableName);
 extern PGDLLEXPORT char *GetRestCatalogName(Oid relationId);
 extern PGDLLEXPORT char *GetRestCatalogNamespace(Oid relationId);
 extern PGDLLEXPORT char *GetRestCatalogTableName(Oid relationId);
@@ -402,12 +454,19 @@ extern PGDLLEXPORT bool RestCatalogVendingEnabledForRelation(Oid relationId);
  * (storage/storage_credentials.c) on the way to pgduck_server.
  */
 extern PGDLLEXPORT List *IcebergProvideStorageCredentials(Oid relationId);
+extern void ErrorIfVendedCredentialsWithheld(Oid relationId);
 extern PGDLLEXPORT void InvalidateVendedCredentialsCache(void);
-extern PGDLLEXPORT void ReportHTTPError(HttpResult httpResult, int level);
+extern PGDLLEXPORT void ReportHTTPError(HttpResult httpResult, int level, RestCatalogOp op,
+										const char *catalogName,
+										const char *namespaceName,
+										const char *tableName);
+extern void GetRestCatalogErrorFields(const char *body, const char **message,
+									  const char **type);
 extern PGDLLEXPORT List *PostHeadersWithAuth(RestCatalogOptions * opts);
 extern PGDLLEXPORT List *DeleteHeadersWithAuth(RestCatalogOptions * opts);
-extern PGDLLEXPORT HttpResult SendRequestToRestCatalog(RestCatalogOptions * opts, HttpMethod method,
-													   const char *url, const char *body, List *headers);
+extern PGDLLEXPORT HttpResult SendRequestToRestCatalog(RestCatalogOptions * opts, RestCatalogOp op,
+													   HttpMethod method, const char *url,
+													   const char *body, List *headers);
 extern PGDLLEXPORT HttpResult SendCredentialRequestToRestCatalog(RestCatalogOptions * opts, const char *url,
 																 const char *body, List *headers);
 extern PGDLLEXPORT RestCatalogRequest * GetAddSnapshotCatalogRequest(IcebergSnapshot * newSnapshot, Oid relationId);

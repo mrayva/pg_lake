@@ -948,6 +948,192 @@ def test_catalog_name_auto_detected_from_v1_config(
         superuser_conn.commit()
 
 
+def test_rest_auth_type_none_sends_no_authorization_header(
+    installcheck,
+    superuser_conn,
+    pg_conn,
+    s3,
+    extension,
+    with_default_location,
+    set_polaris_gucs,
+    polaris_session,
+    create_http_helper_functions,
+):
+    """rest_auth_type 'none' (issue #217) talks to an unauthenticated REST
+    catalog: no USER MAPPING is created at all, and every request the mock
+    catalog receives must carry no Authorization header.
+
+    Reuses the same real-Polaris-metadata-location relay trick as
+    test_catalog_name_auto_detected_from_v1_config, so the read path is
+    exercised end-to-end without needing an actually-unauthenticated Polaris
+    instance (Polaris itself always requires OAuth in this test environment)."""
+    if installcheck:
+        return
+
+    SCHEMA = "no_auth_schema"
+    TABLE = "no_auth_tbl"
+    RO_TABLE = "no_auth_ro_tbl"
+    SERVER_NAME = "no_auth_server"
+
+    # -- 1. Create a writable Polaris table and stage a row, exactly as the
+    #       config-discovery test does, so there is a real metadata-location
+    #       for the mock to relay.
+    run_command(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}", pg_conn)
+    run_command(
+        f"CREATE TABLE {SCHEMA}.{TABLE} (id bigint, v text) USING iceberg WITH (catalog='rest')",
+        pg_conn,
+    )
+    run_command(
+        f"INSERT INTO {SCHEMA}.{TABLE} SELECT i, i::text FROM generate_series(1,5) i",
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    endpoint = (
+        f"http://{server_params.POLARIS_HOSTNAME}"
+        f":{server_params.POLARIS_PORT}/api/catalog"
+    )
+    load_url = (
+        f"{endpoint}/v1/{server_params.PG_DATABASE}"
+        f"/namespaces/{SCHEMA}/tables/{TABLE}"
+    )
+    polaris_token = get_polaris_access_token()
+    resp = requests.get(load_url, headers={"Authorization": f"Bearer {polaris_token}"})
+    assert resp.status_code == 200, f"Polaris loadTable failed: {resp.text}"
+    real_metadata_location = resp.json()["metadata-location"]
+
+    # -- 2. Start a mock REST catalog that serves namespace-exists and
+    #       loadTable (relaying the real metadata-location), and records
+    #       every incoming request's headers so the test can assert none of
+    #       them ever carry an Authorization header.  Also serves /v1/config
+    #       so catalog_name auto-detection (FetchRestCatalogConfigPrefix, the
+    #       same header builder) is exercised too, not just namespace/table
+    #       lookups.
+    received_headers = []
+    NO_AUTH_MOCK_PREFIX = "no-auth-prefix"
+
+    def _make_no_auth_handler(metadata_location):
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _json(self, status, body):
+                encoded = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def _handle(self):
+                received_headers.append(dict(self.headers.items()))
+
+                if self.path.endswith("/v1/config"):
+                    self._json(
+                        200,
+                        {"overrides": {}, "defaults": {"prefix": NO_AUTH_MOCK_PREFIX}},
+                    )
+                    return
+
+                if "/namespaces/" not in self.path:
+                    # Anything unexpected here -- e.g. an /oauth/tokens
+                    # request -- would mean rest_auth_type 'none' regressed
+                    # into trying to authenticate.  Fail with a clear 404
+                    # instead of an unhandled IndexError in the server thread.
+                    self._json(404, {"error": f"unexpected path: {self.path}"})
+                    return
+
+                if "/tables" not in self.path:
+                    ns = self.path.split("/namespaces/", 1)[1].split("?")[0].rstrip("/")
+                    self._json(200, {"namespace": [ns], "properties": {}})
+                    return
+
+                self._json(200, {"metadata-location": metadata_location})
+
+            def do_GET(self):
+                self._handle()
+
+            def do_POST(self):
+                self._handle()
+
+        return _Handler
+
+    port = _cfg_disc_free_port()
+    httpd = _HTTPServer(
+        ("127.0.0.1", port), _make_no_auth_handler(real_metadata_location)
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        # -- 3. Create a SERVER with rest_auth_type 'none'.  No USER MAPPING
+        #       is created at all -- proving ValidateRestCatalogOptions'
+        #       credential check is skipped for this auth type.  catalog_name
+        #       is deliberately left unset so CREATE TABLE also exercises
+        #       /v1/config auto-detection (FetchRestCatalogConfigPrefix)
+        #       through the same unauthenticated mock.
+        run_command(
+            f"""
+            CREATE SERVER {SERVER_NAME} TYPE 'rest'
+                FOREIGN DATA WRAPPER iceberg_catalog
+                OPTIONS (
+                    rest_endpoint 'http://127.0.0.1:{port}',
+                    rest_auth_type 'none',
+                    location_prefix 's3://{TEST_BUCKET}/'
+                )
+            """,
+            superuser_conn,
+        )
+        run_command(
+            f"GRANT USAGE ON FOREIGN SERVER {SERVER_NAME} TO PUBLIC",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+        run_command(
+            f"""
+            CREATE TABLE {SCHEMA}.{RO_TABLE} ()
+                USING iceberg
+                WITH (
+                    catalog='{SERVER_NAME}',
+                    read_only='true',
+                    catalog_namespace='{SCHEMA}',
+                    catalog_table_name='{TABLE}'
+                )
+            """,
+            pg_conn,
+        )
+        pg_conn.commit()
+
+        # -- 4. SELECT exercises the full read path (namespace-exists check +
+        #       loadTable) against the unauthenticated mock catalog.
+        results = run_query(f"SELECT count(*) FROM {SCHEMA}.{RO_TABLE}", pg_conn)
+        assert results[0][0] == 5, (
+            f"Expected 5 rows from the unauthenticated read-only table, "
+            f"got {results[0][0]}"
+        )
+
+        # -- 5. The real assertion: no request to the mock catalog ever
+        #       carried an Authorization header.
+        assert received_headers, "mock catalog received no requests at all"
+        for headers in received_headers:
+            assert "Authorization" not in headers, (
+                f"rest_auth_type 'none' must not send an Authorization header, "
+                f"got headers: {headers}"
+            )
+
+        pg_conn.rollback()
+
+    finally:
+        httpd.shutdown()
+        thread.join(timeout=5)
+
+        run_command(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE", pg_conn)
+        pg_conn.commit()
+
+        run_command(f"DROP SERVER IF EXISTS {SERVER_NAME} CASCADE", superuser_conn)
+        superuser_conn.commit()
+
+
 def test_rest_endpoint_path_is_honored(
     installcheck,
     superuser_conn,
@@ -1876,7 +2062,7 @@ def test_drop_server_blocks_on_active_query(
         dropper_conn.close()
 
 
-def test_reject_writable_table_on_server_with_catalog_name(
+def test_writable_table_on_server_with_catalog_name(
     installcheck,
     superuser_conn,
     pg_conn,
@@ -1887,12 +2073,13 @@ def test_reject_writable_table_on_server_with_catalog_name(
     create_http_helper_functions,
 ):
     """
-    Creating a writable table on a server that has catalog_name set must
-    be rejected, because writable tables always derive the catalog name
-    from the database name.
+    A writable table on a server with catalog_name set is created under that
+    catalog (#690).  Here catalog_name is the database name, which is the
+    Polaris catalog CI provisions, so the prefix is not stored on the table
+    and the table behaves like one on a server without catalog_name.
     """
     if installcheck:
-        return
+        pytest.skip("Requires an isolated test cluster")
 
     SERVER_NAME = "rest_catalog_has_catname"
     SCHEMA_NAME = TABLE_NAMESPACE
@@ -1925,9 +2112,9 @@ def test_reject_writable_table_on_server_with_catalog_name(
     )
     superuser_conn.commit()
 
-    # Own the schema with pg_conn so the CREATE TABLE below reaches the
-    # catalog_name rejection rather than tripping a permission check. Drop any
-    # leftover first (as superuser, so it works regardless of who leaked it):
+    # Own the schema with pg_conn so the CREATE TABLE below does not trip a
+    # permission check. Drop any leftover first (as superuser, so it works
+    # regardless of who leaked it):
     # this test shares TABLE_NAMESPACE with the other writable-REST tests, and
     # they may land in the same pytest-split group in any order.
     run_command(f"DROP SCHEMA IF EXISTS {SCHEMA_NAME} CASCADE", superuser_conn)
@@ -1935,24 +2122,384 @@ def test_reject_writable_table_on_server_with_catalog_name(
     run_command(f"CREATE SCHEMA {SCHEMA_NAME}", pg_conn)
     pg_conn.commit()
 
-    err = run_command(
-        f"CREATE TABLE {SCHEMA_NAME}.reject_catname (id bigint) "
+    run_command(
+        f"CREATE TABLE {SCHEMA_NAME}.server_catname (id bigint) "
         f"USING iceberg WITH (catalog='{SERVER_NAME}')",
         pg_conn,
-        raise_error=False,
     )
-    assert err is not None
+    pg_conn.commit()
+
+    run_command(f"INSERT INTO {SCHEMA_NAME}.server_catname VALUES (1)", pg_conn)
+    pg_conn.commit()
     assert (
-        "writable REST catalog tables cannot use a server with catalog_name set"
-        in str(err)
+        run_query(f"SELECT count(*) FROM {SCHEMA_NAME}.server_catname", pg_conn)[0][0]
+        == 1
     )
-    pg_conn.rollback()
+
+    # the prefix equals the database name, so nothing is stored on the table
+    stored = run_query(
+        f"""
+        SELECT option_value FROM pg_options_to_table(
+            (SELECT ftoptions FROM pg_foreign_table
+             WHERE ftrelid = '{SCHEMA_NAME}.server_catname'::regclass))
+        WHERE option_name = 'catalog_name'
+        """,
+        pg_conn,
+    )
+    assert stored == []
+
+    # Child RELEASE keeps work provisional until its parent is committed.
+    # Verify rollback through a REST attachment, not just the local table.
+    run_command(f"INSERT INTO {SCHEMA_NAME}.server_catname VALUES (2)", pg_conn)
+    run_command("SAVEPOINT parent", pg_conn)
+    run_command(f"UPDATE {SCHEMA_NAME}.server_catname SET id=99 WHERE id=1", pg_conn)
+    run_command(
+        f"ALTER TABLE {SCHEMA_NAME}.server_catname ADD COLUMN discarded int", pg_conn
+    )
+    run_command("SAVEPOINT child", pg_conn)
+    run_command(f"DELETE FROM {SCHEMA_NAME}.server_catname WHERE id=2", pg_conn)
+    run_command("RELEASE child", pg_conn)
+    run_command("ROLLBACK TO parent", pg_conn)
+    pg_conn.commit()
+    run_command(
+        f"CREATE TABLE {SCHEMA_NAME}.rest_check () USING iceberg "
+        f"WITH (catalog='{SERVER_NAME}', read_only=true, "
+        f"catalog_namespace='{SCHEMA_NAME}', catalog_table_name='server_catname')",
+        pg_conn,
+    )
+    pg_conn.commit()
+    assert run_query(
+        f"SELECT * FROM {SCHEMA_NAME}.rest_check ORDER BY id", pg_conn
+    ) == [[1], [2]]
 
     # Clean up so we do not leak the schema to a later test in the same group.
     run_command(f"DROP SCHEMA IF EXISTS {SCHEMA_NAME} CASCADE", pg_conn)
     pg_conn.commit()
 
     superuser_conn.rollback()
+    run_command(f"DROP SERVER {SERVER_NAME} CASCADE", superuser_conn)
+    superuser_conn.commit()
+
+
+def test_drop_table_inside_rolled_back_savepoint_preserves_rest_table(
+    installcheck,
+    superuser_conn,
+    pg_conn,
+    s3,
+    extension,
+    with_default_location,
+    polaris_session,
+    create_http_helper_functions,
+):
+    """
+    DROP TABLE inside a rolled-back savepoint must not send the delete request
+    to the REST catalog at commit.  Without savepoint rollback support, the
+    queued drop is still pushed, deleting the table from the catalog even
+    though Postgres kept it.  This is the data-loss case on main.
+    """
+    if installcheck:
+        pytest.skip("Requires an isolated test cluster")
+
+    SERVER_NAME = "rest_drop_savepoint"
+    SCHEMA_NAME = TABLE_NAMESPACE
+
+    creds = json.loads(Path(server_params.POLARIS_PRINCIPAL_CREDS_FILE).read_text())
+    client_id = creds["credentials"]["clientId"]
+    client_secret = creds["credentials"]["clientSecret"]
+    endpoint = f"http://localhost:{server_params.POLARIS_PORT}/api/catalog"
+
+    run_command(
+        f"""
+        CREATE SERVER {SERVER_NAME} TYPE 'rest'
+            FOREIGN DATA WRAPPER iceberg_catalog
+            OPTIONS (rest_endpoint '{endpoint}',
+                     catalog_name '{server_params.PG_DATABASE}',
+                     location_prefix 's3://{TEST_BUCKET}')
+        """,
+        superuser_conn,
+    )
+    run_command(
+        f"""
+        CREATE USER MAPPING FOR PUBLIC SERVER {SERVER_NAME}
+            OPTIONS (client_id '{client_id}', client_secret '{client_secret}')
+        """,
+        superuser_conn,
+    )
+    run_command(
+        f"GRANT USAGE ON FOREIGN SERVER {SERVER_NAME} TO PUBLIC",
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    run_command(f"DROP SCHEMA IF EXISTS {SCHEMA_NAME} CASCADE", superuser_conn)
+    superuser_conn.commit()
+    run_command(f"CREATE SCHEMA {SCHEMA_NAME}", pg_conn)
+    pg_conn.commit()
+
+    run_command(
+        f"CREATE TABLE {SCHEMA_NAME}.drop_sv (id bigint) "
+        f"USING iceberg WITH (catalog='{SERVER_NAME}')",
+        pg_conn,
+    )
+    pg_conn.commit()
+    run_command(f"INSERT INTO {SCHEMA_NAME}.drop_sv VALUES (1)", pg_conn)
+    pg_conn.commit()
+
+    # DROP inside a savepoint, then roll it back and insert another row.
+    run_command("SAVEPOINT s", pg_conn)
+    run_command(f"DROP TABLE {SCHEMA_NAME}.drop_sv", pg_conn)
+    run_command("ROLLBACK TO SAVEPOINT s", pg_conn)
+    run_command(f"INSERT INTO {SCHEMA_NAME}.drop_sv VALUES (2)", pg_conn)
+    pg_conn.commit()
+
+    # The table must still exist in the REST catalog: on main the queued
+    # drop is still sent at commit and this GET returns 404.
+    url = (
+        f"http://{server_params.POLARIS_HOSTNAME}:{server_params.POLARIS_PORT}"
+        f"/api/catalog/v1/{server_params.PG_DATABASE}"
+        f"/namespaces/{SCHEMA_NAME}/tables/drop_sv"
+    )
+    resp = polaris_session.get(url, timeout=5)
+    assert resp.status_code == 200, resp.text
+
+    # Attach read-only and verify both rows survived.
+    run_command(
+        f"CREATE TABLE {SCHEMA_NAME}.drop_sv_check () USING iceberg "
+        f"WITH (catalog='{SERVER_NAME}', read_only=true, "
+        f"catalog_namespace='{SCHEMA_NAME}', catalog_table_name='drop_sv')",
+        pg_conn,
+    )
+    pg_conn.commit()
+    assert run_query(
+        f"SELECT * FROM {SCHEMA_NAME}.drop_sv_check ORDER BY id", pg_conn
+    ) == [[1], [2]]
+
+    run_command(f"DROP SCHEMA IF EXISTS {SCHEMA_NAME} CASCADE", pg_conn)
+    pg_conn.commit()
+    superuser_conn.rollback()
+    run_command(f"DROP SERVER {SERVER_NAME} CASCADE", superuser_conn)
+    superuser_conn.commit()
+
+
+def test_table_on_legacy_snowflake_server_keeps_its_server(
+    installcheck,
+    superuser_conn,
+    pg_conn,
+    s3,
+    extension,
+    with_default_location,
+    polaris_session,
+    create_http_helper_functions,
+):
+    """
+    A table created with catalog='snowflake' before the name became an alias
+    for the built-in REST catalog keeps using the user's server of that name,
+    including for DROP TABLE.  New tables cannot use catalog='snowflake' while
+    that server exists.
+    """
+    if installcheck:
+        pytest.skip("Requires an isolated test cluster")
+
+    SERVER_NAME = "rest_legacy_snowflake"
+    SCHEMA_NAME = TABLE_NAMESPACE
+
+    creds = json.loads(Path(server_params.POLARIS_PRINCIPAL_CREDS_FILE).read_text())
+    client_id = creds["credentials"]["clientId"]
+    client_secret = creds["credentials"]["clientSecret"]
+    endpoint = f"http://localhost:{server_params.POLARIS_PORT}/api/catalog"
+
+    run_command(
+        f"""
+        CREATE SERVER {SERVER_NAME} TYPE 'rest'
+            FOREIGN DATA WRAPPER iceberg_catalog
+            OPTIONS (rest_endpoint '{endpoint}',
+                     catalog_name '{server_params.PG_DATABASE}',
+                     location_prefix 's3://{TEST_BUCKET}')
+        """,
+        superuser_conn,
+    )
+    run_command(
+        f"""
+        CREATE USER MAPPING FOR PUBLIC SERVER {SERVER_NAME}
+            OPTIONS (client_id '{client_id}', client_secret '{client_secret}')
+        """,
+        superuser_conn,
+    )
+    run_command(f"DROP SCHEMA IF EXISTS {SCHEMA_NAME} CASCADE", superuser_conn)
+    run_command(f"CREATE SCHEMA {SCHEMA_NAME}", superuser_conn)
+    run_command(
+        f"CREATE TABLE {SCHEMA_NAME}.legacy_sf (id bigint) "
+        f"USING iceberg WITH (catalog='{SERVER_NAME}')",
+        superuser_conn,
+    )
+    superuser_conn.commit()
+    run_command(f"INSERT INTO {SCHEMA_NAME}.legacy_sf VALUES (1)", superuser_conn)
+    superuser_conn.commit()
+
+    # CREATE SERVER rejects the name now, so rename the server and the
+    # table's catalog option the way a 3.5 install would have left them
+    run_command(
+        f"""
+        UPDATE pg_foreign_server SET srvname = 'snowflake'
+        WHERE srvname = '{SERVER_NAME}';
+        UPDATE pg_foreign_table
+        SET ftoptions = array_replace(ftoptions, 'catalog={SERVER_NAME}',
+                                      'catalog=snowflake')
+        WHERE ftrelid = '{SCHEMA_NAME}.legacy_sf'::regclass;
+        """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    # point the built-in catalog nowhere, so any request routed to it fails
+    run_command(
+        "SET pg_lake_iceberg.rest_catalog_host TO 'http://127.0.0.1:1'",
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    try:
+        run_command(f"INSERT INTO {SCHEMA_NAME}.legacy_sf VALUES (2)", superuser_conn)
+        superuser_conn.commit()
+        assert run_query(
+            f"SELECT * FROM {SCHEMA_NAME}.legacy_sf ORDER BY id", superuser_conn
+        ) == [[1], [2]]
+
+        with pytest.raises(psycopg2.errors.AmbiguousParameter, match="ambiguous"):
+            run_command(
+                f"CREATE TABLE {SCHEMA_NAME}.new_sf (id bigint) "
+                f"USING iceberg WITH (catalog='snowflake')",
+                superuser_conn,
+            )
+        superuser_conn.rollback()
+
+        run_command(f"DROP TABLE {SCHEMA_NAME}.legacy_sf", superuser_conn)
+        superuser_conn.commit()
+
+        url = (
+            f"http://{server_params.POLARIS_HOSTNAME}:{server_params.POLARIS_PORT}"
+            f"/api/catalog/v1/{server_params.PG_DATABASE}"
+            f"/namespaces/{SCHEMA_NAME}/tables/legacy_sf"
+        )
+        resp = polaris_session.get(url, timeout=5)
+        assert resp.status_code == 404, resp.text
+    finally:
+        superuser_conn.rollback()
+        run_command("RESET pg_lake_iceberg.rest_catalog_host", superuser_conn)
+        run_command(f"DROP SCHEMA IF EXISTS {SCHEMA_NAME} CASCADE", superuser_conn)
+        run_command("DROP SERVER IF EXISTS snowflake CASCADE", superuser_conn)
+        run_command(f"DROP SERVER IF EXISTS {SERVER_NAME} CASCADE", superuser_conn)
+        superuser_conn.commit()
+
+
+def backend_memory_bytes(conn):
+    return run_query(
+        "SELECT sum(total_bytes)::bigint FROM pg_backend_memory_contexts", conn
+    )[0][0]
+
+
+def test_savepoint_loops_do_not_grow_memory(
+    installcheck,
+    superuser_conn,
+    pg_conn,
+    s3,
+    extension,
+    with_default_location,
+):
+    """
+    Savepoint state is copied only when a subtransaction records Iceberg
+    work, and the version that becomes unreachable is freed.  A PL/pgSQL
+    EXCEPTION block opens a subtransaction per iteration, so a leak grows
+    with the loop count.  This guards the savepoint support itself: an
+    earlier revision copied state on every savepoint and never freed it,
+    about 9 KB per idle savepoint once a table was tracked and 1 MB per
+    rolled-back write that first created the transaction's REST context.
+    main does not copy at all, so this test passes there too.
+    """
+    if installcheck:
+        pytest.skip("Requires an isolated test cluster")
+
+    SERVER_NAME = "rest_savepoint_memory"
+    SCHEMA_NAME = TABLE_NAMESPACE
+
+    creds = json.loads(Path(server_params.POLARIS_PRINCIPAL_CREDS_FILE).read_text())
+    run_command(
+        f"""
+        CREATE SERVER {SERVER_NAME} TYPE 'rest'
+            FOREIGN DATA WRAPPER iceberg_catalog
+            OPTIONS (rest_endpoint 'http://localhost:{server_params.POLARIS_PORT}/api/catalog',
+                     catalog_name '{server_params.PG_DATABASE}',
+                     location_prefix 's3://{TEST_BUCKET}');
+        CREATE USER MAPPING FOR PUBLIC SERVER {SERVER_NAME}
+            OPTIONS (client_id '{creds["credentials"]["clientId"]}',
+                     client_secret '{creds["credentials"]["clientSecret"]}');
+        GRANT USAGE ON FOREIGN SERVER {SERVER_NAME} TO PUBLIC;
+        """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    run_command(f"DROP SCHEMA IF EXISTS {SCHEMA_NAME} CASCADE", superuser_conn)
+    superuser_conn.commit()
+    run_command(f"CREATE SCHEMA {SCHEMA_NAME}", pg_conn)
+    run_command(
+        f"CREATE TABLE {SCHEMA_NAME}.sv_mem (id bigint) "
+        f"USING iceberg WITH (catalog='{SERVER_NAME}')",
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    # Touch the table so the transaction tracks it, then run savepoints
+    # that record nothing: they must not copy anything.  Measured on the
+    # superuser connection, which may read pg_backend_memory_contexts.
+    conn = superuser_conn
+    run_command(f"INSERT INTO {SCHEMA_NAME}.sv_mem VALUES (0)", conn)
+    before = backend_memory_bytes(conn)
+    run_command(
+        """
+        DO $$
+        BEGIN
+            FOR i IN 1..20000 LOOP
+                BEGIN
+                    PERFORM 1;
+                EXCEPTION WHEN others THEN NULL;
+                END;
+            END LOOP;
+        END $$
+        """,
+        conn,
+    )
+    growth = backend_memory_bytes(conn) - before
+    assert growth < 4 * 1024 * 1024, f"grew {growth} bytes over 20000 savepoints"
+    conn.commit()
+
+    # In a fresh transaction, each iteration's write creates the REST
+    # request context (with its 1 MB commit context) inside the savepoint;
+    # rolling back must free it rather than keep it until commit.
+    before = backend_memory_bytes(conn)
+    run_command(
+        f"""
+        DO $$
+        BEGIN
+            FOR i IN 1..50 LOOP
+                BEGIN
+                    INSERT INTO {SCHEMA_NAME}.sv_mem VALUES (i);
+                    RAISE EXCEPTION 'undo';
+                EXCEPTION WHEN others THEN NULL;
+                END;
+            END LOOP;
+        END $$
+        """,
+        conn,
+    )
+    growth = backend_memory_bytes(conn) - before
+    assert growth < 4 * 1024 * 1024, f"grew {growth} bytes over 50 rolled-back writes"
+    conn.commit()
+
+    assert run_query(f"SELECT id FROM {SCHEMA_NAME}.sv_mem", pg_conn) == [[0]]
+
+    run_command(f"DROP SCHEMA {SCHEMA_NAME} CASCADE", pg_conn)
+    pg_conn.commit()
     run_command(f"DROP SERVER {SERVER_NAME} CASCADE", superuser_conn)
     superuser_conn.commit()
 

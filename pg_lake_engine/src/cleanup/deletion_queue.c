@@ -94,7 +94,8 @@ flush_deletion_queue(PG_FUNCTION_ARGS)
 	/* remove all */
 	bool		isFull = true;
 	bool		isVerbose = false;
-	List	   *deletionQueueRecords = GetDeletionQueueRecords(relationId, isFull,
+	List	   *relationIdList = OidIsValid(relationId) ? list_make1_oid(relationId) : NIL;
+	List	   *deletionQueueRecords = GetDeletionQueueRecords(relationIdList, isFull,
 															   PER_LOOP_FILE_CLEANUP_LIMIT);
 
 	/* removes everything it can, so there is no budget to report back on */
@@ -117,7 +118,15 @@ flush_deletion_queue(PG_FUNCTION_ARGS)
 
 /*
  * RemoveDeletionQueueRecords removes all files that are no longer referenced .
- * Returns true if at least one file was successfully removed.
+ * Returns true if at least one file was successfully removed and nothing
+ * failed, which is the signal to the caller that another pass is worth doing.
+ *
+ * The walk stops at the first record it could not remove: whatever the object
+ * store is unhappy about is rarely specific to one path, so trying the rest
+ * mostly buys a failed request and a retry_count per record. The records left
+ * unattempted keep their row and their retry_count, so the next pass picks them
+ * up; the one that failed is held back by IncrementDeletionQueueRetryCount
+ * until VacuumFileRemoveRetryInterval has passed.
  *
  * When filesRemoved is given it reports how many of the records were actually
  * removed, which is fewer than the number of records whenever a removal failed.
@@ -137,6 +146,9 @@ RemoveDeletionQueueRecords(List *deletionQueueRecords, bool isVerbose, int *file
 	 * draining.
 	 */
 	bool		producedNewDeletionRows = false;
+
+	/* set once a record could not be removed, which ends the walk */
+	bool		removalFailed = false;
 
 	ListCell   *cleanupRecordCell = NULL;
 
@@ -160,6 +172,8 @@ RemoveDeletionQueueRecords(List *deletionQueueRecords, bool isVerbose, int *file
 	 * vacuum cycle, and therefore catalog publication, waiting behind it.
 	 */
 	List	   *deletionBatch = NIL;
+	int			prefixesDeleted = 0;
+	int			metadataResolved = 0;
 
 	foreach(cleanupRecordCell, deletionQueueRecords)
 	{
@@ -167,12 +181,15 @@ RemoveDeletionQueueRecords(List *deletionQueueRecords, bool isVerbose, int *file
 
 		if (entry->resolveMetadata)
 		{
-			ereport(isVerbose ? INFO : LOG,
+			ereport(isVerbose ? INFO : DEBUG1,
 					(errmsg("resolving referenced files of dropped table metadata %s",
 							entry->path)));
 
 			if (ExpandMetadataResolveRecord(entry->path))
+			{
 				producedNewDeletionRows = true;
+				metadataResolved++;
+			}
 			else
 			{
 				/*
@@ -180,6 +197,8 @@ RemoveDeletionQueueRecords(List *deletionQueueRecords, bool isVerbose, int *file
 				 * the row and retry later.
 				 */
 				failedFilePathList = lappend(failedFilePathList, entry->path);
+				removalFailed = true;
+				break;
 			}
 
 			continue;
@@ -191,23 +210,33 @@ RemoveDeletionQueueRecords(List *deletionQueueRecords, bool isVerbose, int *file
 			 * A prefix row expands into an unbounded listing plus delete, so
 			 * it stays a request of its own.
 			 */
-			if (DeleteQueuedPrefix(entry->path, isVerbose))
-				deletedFilePathList = lappend(deletedFilePathList, entry->path);
-			else
+			if (!DeleteQueuedPrefix(entry->path, isVerbose))
+			{
 				failedFilePathList = lappend(failedFilePathList, entry->path);
+				removalFailed = true;
+				break;
+			}
+
+			deletedFilePathList = lappend(deletedFilePathList, entry->path);
+			prefixesDeleted++;
 
 			continue;
 		}
 
-		ereport(isVerbose ? INFO : LOG,
+		ereport(isVerbose ? INFO : DEBUG1,
 				(errmsg("deleting expired file %s", entry->path)));
 
 		deletionBatch = lappend(deletionBatch, entry->path);
 
 		if (list_length(deletionBatch) >= FILE_DELETION_BATCH_SIZE)
 		{
-			DeleteRemoteFileBatch(deletionBatch, &deletedFilePathList,
-								  &failedFilePathList);
+			if (!DeleteRemoteFileBatch(deletionBatch, &deletedFilePathList,
+									   &failedFilePathList))
+			{
+				removalFailed = true;
+				break;
+			}
+
 			deletionBatch = NIL;
 
 			/*
@@ -218,8 +247,12 @@ RemoveDeletionQueueRecords(List *deletionQueueRecords, bool isVerbose, int *file
 		}
 	}
 
-	/* whatever did not fill a batch */
-	DeleteRemoteFileBatch(deletionBatch, &deletedFilePathList, &failedFilePathList);
+	if (!removalFailed)
+	{
+		/* whatever did not fill a batch */
+		removalFailed = !DeleteRemoteFileBatch(deletionBatch, &deletedFilePathList,
+											   &failedFilePathList);
+	}
 
 	if (list_length(deletedFilePathList) > 0)
 	{
@@ -236,10 +269,33 @@ RemoveDeletionQueueRecords(List *deletionQueueRecords, bool isVerbose, int *file
 		*filesRemoved = list_length(deletedFilePathList);
 	}
 
+	/* log a summary of what we did at LOG level */
+	{
+		int			totalDeleted = list_length(deletedFilePathList);
+		int			totalFailed = list_length(failedFilePathList);
+		int			filesDeleted = totalDeleted - prefixesDeleted;
+
+		if (totalDeleted > 0 || totalFailed > 0 || metadataResolved > 0)
+		{
+			ereport(LOG,
+					(errmsg("deletion queue: removed %d file(s) and %d prefix(es), "
+							"resolved %d metadata record(s), %d failure(s)",
+							filesDeleted, prefixesDeleted,
+							metadataResolved, totalFailed)));
+		}
+	}
+
 	/*
 	 * Keep draining if we deleted something, or if we produced new per-file
-	 * rows that the next pass still has to delete.
+	 * rows that the next pass still has to delete -- but not if a removal
+	 * failed, in which case the paths this pass did not get to wait for the
+	 * next cleanup cycle.
 	 */
+	if (removalFailed)
+	{
+		return false;
+	}
+
 	return list_length(deletedFilePathList) > 0 || producedNewDeletionRows;
 }
 
@@ -252,7 +308,7 @@ RemoveDeletionQueueRecords(List *deletionQueueRecords, bool isVerbose, int *file
 static bool
 DeleteQueuedPrefix(char *path, bool isVerbose)
 {
-	ereport(isVerbose ? INFO : LOG,
+	ereport(isVerbose ? INFO : DEBUG1,
 			(errmsg("deleting expired prefix %s", path)));
 
 	return DeleteRemotePrefix(path);
@@ -422,6 +478,11 @@ IncrementDeletionQueueRetryCount(List *failedRemovalPaths)
  * GetDeletionQueueRecords gets a list of paths that are eligible for
  * deletion, meaning delete_after condition is met on DELETION_QUEUE_TABLE.
  *
+ * It claims the rows of all tables in relationIdList together, so that the
+ * caller removes them in shared batches rather than with at least one
+ * request per table. With relationIdList NIL it claims the rows of tables
+ * that no longer exist.
+ *
  * Unless isFull is set, at most maxRecords rows are claimed, capped at
  * PER_LOOP_FILE_CLEANUP_LIMIT so that one pass cannot hold a transaction open
  * for an unbounded amount of work no matter what the caller asks for. Callers
@@ -441,7 +502,7 @@ IncrementDeletionQueueRetryCount(List *failedRemovalPaths)
  * asking to try everything now.
  */
 List *
-GetDeletionQueueRecords(Oid relationId, bool isFull, int maxRecords)
+GetDeletionQueueRecords(List *relationIdList, bool isFull, int maxRecords)
 {
 	MemoryContext callerContext = CurrentMemoryContext;
 	List	   *result = NIL;
@@ -451,14 +512,14 @@ GetDeletionQueueRecords(Oid relationId, bool isFull, int maxRecords)
 	appendStringInfo(query,
 					 "WITH del AS (");
 
-	if (OidIsValid(relationId))
+	if (relationIdList != NIL)
 	{
 		appendStringInfo(query,
 						 "    SELECT ctid, path, orphaned_at, retry_count, is_prefix, resolve_metadata "
 						 "    FROM " DELETION_QUEUE_TABLE " "
 						 "    WHERE (orphaned_at IS NULL or pg_catalog.now() OPERATOR(pg_catalog.>=) (orphaned_at OPERATOR(pg_catalog.+) INTERVAL '%d seconds')) AND "
-						 "		  table_name OPERATOR(pg_catalog.=) %d AND retry_count OPERATOR(pg_catalog.<=) %d ",
-						 OrphanedFileRetentionPeriod, relationId, VacuumFileRemoveMaxRetries);
+						 "		  table_name::pg_catalog.oid OPERATOR(pg_catalog.=) ANY($1) AND retry_count OPERATOR(pg_catalog.<=) %d ",
+						 OrphanedFileRetentionPeriod, VacuumFileRemoveMaxRetries);
 
 		if (!isFull)
 			appendStringInfo(query,
@@ -507,12 +568,24 @@ GetDeletionQueueRecords(Oid relationId, bool isFull, int maxRecords)
 					 ") "
 					 "SELECT path, orphaned_at, retry_count, is_prefix, resolve_metadata FROM del");
 
+	/* $1 is only referenced by the claim for given tables */
+	Oid			argTypes[1] = {OIDARRAYOID};
+	Datum		argValues[1] = {0};
+	int			argCount = 0;
+
+	if (relationIdList != NIL)
+	{
+		argValues[0] = PointerGetDatum(OidListToArray(relationIdList));
+		argCount = 1;
+	}
+
 	/* switch to schema owner, we assume callers checked permissions */
 	SPI_START_EXTENSION_OWNER(PgLakeTable);
 
 	bool		readOnly = false;
 
-	SPI_execute(query->data, readOnly, 0);
+	SPI_execute_with_args(query->data, argCount, argTypes, argValues, NULL,
+						  readOnly, 0);
 
 	for (int rowIndex = 0; rowIndex < SPI_processed; rowIndex++)
 	{
@@ -535,6 +608,28 @@ GetDeletionQueueRecords(Oid relationId, bool isFull, int maxRecords)
 	SPI_END();
 
 	return result;
+}
+
+
+/*
+ * ClearDeletionQueue removes every row from the deletion queue without deleting
+ * the files they name.
+ *
+ * DELETE rather than TRUNCATE, because TRUNCATE would take ACCESS EXCLUSIVE on
+ * a table a concurrent VACUUM drain writes, and a publication that does not
+ * publish truncate would not replicate it, leaving the rows on the subscriber.
+ */
+void
+ClearDeletionQueue(void)
+{
+	/* switch to schema owner, we assume callers checked permissions */
+	SPI_START_EXTENSION_OWNER(PgLakeTable);
+
+	bool		readOnly = false;
+
+	SPI_execute("DELETE FROM " DELETION_QUEUE_TABLE, readOnly, 0);
+
+	SPI_END();
 }
 
 
@@ -575,6 +670,58 @@ InsertMetadataResolveRecord(char *metadataPath, Oid relationId, TimestampTz orph
 	InsertDeletionQueueRecordExtended(metadataPath, relationId, orphanedAt,
 									  isPrefix, resolveMetadata);
 }
+
+/*
+ * RequeueFailedRemovals hands paths whose removal from remote storage failed to
+ * the deletion queue, so a failed removal is retried rather than lost. The
+ * in-progress file queue has nowhere to record an attempt (see
+ * RemoveInProgressFiles), while this queue has retry_count, the retry interval
+ * and the cap that eventually retires a path, so a path that keeps failing
+ * stays visible in a table instead of being left behind in the object store
+ * with nothing pointing at it.
+ *
+ * The rows carry no table, because a path is all the in-progress queue knows
+ * about them, and an untabled row is claimed by the dropped-table pass, which
+ * the autovacuum worker runs ahead of the per-table ones. orphaned_at stays
+ * NULL, since a path that reached the in-progress queue is already orphaned and
+ * has no retention period left to wait out. The attempt that just failed is
+ * recorded as the first one, so the next is held off for
+ * VacuumFileRemoveRetryInterval rather than made again in the following pass.
+ *
+ * A path already in the queue is left as it is. The two queues are independent,
+ * so the same path can be in both, and a unique violation here would abort the
+ * whole pass -- including the removals that did succeed.
+ */
+void
+RequeueFailedRemovals(List *paths, bool isPrefix)
+{
+	if (paths == NIL)
+	{
+		return;
+	}
+
+	char	   *query =
+		"insert into " DELETION_QUEUE_TABLE " "
+		"(path, table_name, is_prefix, retry_count, last_attempt_at) "
+		"select requeued.path, $2, $3, 1, pg_catalog.now() "
+		"from pg_catalog.unnest($1) AS requeued(path) "
+		"on conflict (path) do nothing";
+
+	DECLARE_SPI_ARGS(3);
+	SPI_ARG_VALUE(1, TEXTARRAYOID, StringListToArray(paths), false);
+	SPI_ARG_VALUE(2, OIDOID, InvalidOid, false);
+	SPI_ARG_VALUE(3, BOOLOID, isPrefix, false);
+
+	/* switch to schema owner, we assume callers checked permissions */
+	SPI_START_EXTENSION_OWNER(PgLakeTable);
+
+	bool		readOnly = false;
+
+	SPI_EXECUTE(query, readOnly);
+
+	SPI_END();
+}
+
 
 /*
 * InsertDeletionQueueRecordExtended is the internal function to insert

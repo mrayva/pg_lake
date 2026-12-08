@@ -26,6 +26,7 @@
 #include "pg_lake/json/json_reader.h"
 #include "pg_lake/pgduck/client.h"
 #include "pg_lake/pgduck/explain.h"
+#include "pg_lake/pgduck/query_engine.h"
 #include "utils/fmgrprotos.h"
 #include "utils/jsonb.h"
 
@@ -55,21 +56,23 @@ typedef struct PhysicalOperator
 }			PhysicalOperator;
 
 
-static char *GetExplainJson(char *query, int numParams, const char **parameterValues);
+static char *GetExplainJson(QueryEngine queryEngine, char *query, int numParams,
+							const char **parameterValues);
 static void ExplainPhysicalOperator(PhysicalOperator * operator, ExplainState *es);
 static void ReadPhysicalOperator(JsonbContainer *json, PhysicalOperator * operator);
 static void ReadExtraInfo(const char *key, JsonbValue *jsonValue, ExtraInfo * property);
 
 
 /*
- * ExplainPGDuckQuery explains a query using pgduck and emits explain output
- * using the PostgreSQL API.
+ * ExplainPGDuckQuery explains a query using the given query engine and emits
+ * explain output using the PostgreSQL API.
  */
 void
-ExplainPGDuckQuery(char *query, int numParams, const char **parameterValues,
-				   ExplainState *es)
+ExplainPGDuckQuery(QueryEngine queryEngine, char *query, int numParams,
+				   const char **parameterValues, ExplainState *es)
 {
-	char	   *explainOutput = GetExplainJson(query, numParams, parameterValues);
+	char	   *explainOutput = GetExplainJson(queryEngine, query, numParams,
+											   parameterValues);
 	Datum		jsonbDatum = DirectFunctionCall1(jsonb_in, PointerGetDatum(explainOutput));
 	Jsonb	   *explainJsonb = DatumGetJsonbP(jsonbDatum);
 
@@ -204,13 +207,15 @@ ReadExtraInfo(const char *key, JsonbValue *jsonValue, ExtraInfo * property)
  * GetExplainJson gets the explain output for a query as JSON.
  */
 static char *
-GetExplainJson(char *query, int numParams, const char **parameterValues)
+GetExplainJson(QueryEngine queryEngine, char *query, int numParams,
+			   const char **parameterValues)
 {
 	char	   *explainCommand = psprintf("explain (format 'json') %s", query);
 
 	char	   *value = NULL;
 
-	PGDuckConnection *pgDuckConn = GetPGDuckConnection();
+	/* the plan can depend on the TimeZone, e.g. when a filter is folded */
+	PGDuckConnection *pgDuckConn = GetQueryEngineConnection(queryEngine, true);
 
 	SendQueryWithParams(pgDuckConn, explainCommand, numParams, parameterValues);
 
@@ -223,6 +228,19 @@ GetExplainJson(char *query, int numParams, const char **parameterValues)
 	{
 		int			rowCount = PQntuples(result);
 		int			columnCount = PQnfields(result);
+
+		/* DuckDB returns the plan in the second of two columns */
+		if (!QueryEnginesEqual(queryEngine, PGDUCK_QUERY_ENGINE) &&
+			(columnCount < 2 || rowCount < 1))
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_ERROR),
+					 errmsg("server \"%s\" did not return a DuckDB query plan",
+							GetQueryEngineName(queryEngine)),
+					 errdetail("EXPLAIN shows the plan that the query engine "
+							   "returns for DuckDB's explain (format 'json'), "
+							   "which has a row with two columns. The engine "
+							   "returned %d rows with %d columns.",
+							   rowCount, columnCount)));
 
 		if (columnCount < 2)
 			ereport(ERROR, (errmsg("unexpected column count %d", columnCount)));
@@ -240,6 +258,14 @@ GetExplainJson(char *query, int numParams, const char **parameterValues)
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	/* Finish the single-row query before closing its connection. */
+	result = WaitForLastResult(pgDuckConn);
+	if (result != NULL)
+	{
+		CheckPGDuckResult(pgDuckConn, result);
+		PQclear(result);
+	}
 
 	ReleasePGDuckConnection(pgDuckConn);
 

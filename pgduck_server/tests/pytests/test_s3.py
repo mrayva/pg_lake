@@ -1,5 +1,8 @@
 import os
 import pytest
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from moto.server import ThreadedMotoServer
 import boto3
 from utils_pytest import *
@@ -31,6 +34,75 @@ def test_copy_to_parquet_s3(s3, pgduck_conn):
     results = perform_query_on_cursor("SELECT count(*) FROM mytable", pgduck_conn)
     assert len(results) == 1
     assert results[0][0] == 100
+
+    pgduck_conn.rollback()
+
+
+def test_s3_upload_part_size(s3, pgduck_conn):
+    """
+    The S3 uploader holds one part buffer per file being written, sized as
+    s3_uploader_max_filesize / s3_uploader_max_parts_per_file. At DuckDB's
+    800GB default that is 76.5MiB, more than the whole memory_limit below.
+    """
+    results = perform_query_on_cursor(
+        "SELECT current_setting('s3_uploader_max_filesize')", pgduck_conn
+    )
+    assert results[0][0] == "50GB"
+
+    prefix = "test_s3_upload_part_size"
+    perform_query("SET GLOBAL memory_limit TO '64MB'", pgduck_conn)
+    try:
+        # ~16MB of incompressible CSV, so the upload spans several 5MiB parts
+        perform_query(
+            f"""
+            COPY (SELECT range, md5(range::text) || md5((range + 1)::text) FROM range(250000))
+            TO 's3://{TEST_BUCKET}/{prefix}/data.csv';
+        """,
+            pgduck_conn,
+        )
+    finally:
+        perform_query("RESET GLOBAL memory_limit", pgduck_conn)
+
+    results = perform_query_on_cursor(
+        f"SELECT count(*) FROM read_csv('s3://{TEST_BUCKET}/{prefix}/data.csv')",
+        pgduck_conn,
+    )
+    assert results[0][0] == 250000
+
+    pgduck_conn.rollback()
+
+
+def test_s3_connection_caching(s3, pgduck_conn):
+    """
+    Later requests to the same host reuse a pooled connection rather than
+    doing a new TCP and TLS handshake.
+    """
+    results = perform_query_on_cursor(
+        "SELECT current_setting('httpfs_connection_caching')", pgduck_conn
+    )
+    assert results[0][0] == True
+
+    # upload directly, so reads are not served from the cache-on-write copy
+    key = "test_s3_connection_caching/data.csv"
+    s3.put_object(Bucket=TEST_BUCKET, Key=key, Body=b"x\n1\n2\n3\n")
+
+    perform_query("CALL enable_logging('HTTPFSInfo')", pgduck_conn)
+    try:
+        for _ in range(3):
+            results = perform_query_on_cursor(
+                f"SELECT count(*) FROM read_csv('s3://{TEST_BUCKET}/{key}')",
+                pgduck_conn,
+            )
+            assert results[0][0] == 3
+
+        results = perform_query_on_cursor(
+            "SELECT count(*) FROM duckdb_logs WHERE message LIKE '%connection_cache_hit%'",
+            pgduck_conn,
+        )
+        assert results[0][0] > 0
+    finally:
+        perform_query("CALL disable_logging()", pgduck_conn)
+        perform_query("CALL truncate_duckdb_logs()", pgduck_conn)
 
     pgduck_conn.rollback()
 
@@ -507,6 +579,143 @@ def test_pg_lake_remove_file_already_gone(s3, pgduck_conn):
     pgduck_conn.rollback()
 
 
+def test_poisoned_bucket_region_header_is_rejected(pgduck_conn):
+    """Region discovery must only accept a plain AWS region name from the
+    x-amz-bucket-region response header, and cache nothing otherwise.
+
+    The endpoint is configured through a scoped secret rather than an
+    ?s3_endpoint= query argument, because the probe builds its URL from the
+    ParsedS3Url host that S3UrlParse derives from the endpoint before
+    ReadQueryParams applies the query string. A URL-level override would never
+    reach the probe at all. The assertion that the local server was contacted is
+    what keeps this test from passing without exercising the header path.
+    """
+    poison = "attacker.example/evil"
+    bucket = "region-poison-victim"
+    hits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _respond(self):
+            # Mimic S3: the bucket-region header is returned even for an
+            # unauthenticated HEAD, which is exactly the response the region
+            # discovery reads.
+            hits.append((self.command, self.path))
+            self.send_response(200)
+            self.send_header("x-amz-bucket-region", poison)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_HEAD(self):
+            self._respond()
+
+        def do_GET(self):
+            self._respond()
+
+        def log_message(self, *args):
+            pass
+
+    # Bind port 0 and read back the assigned port, so nothing else can claim
+    # it between choosing and listening.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    url = f"s3://{bucket}/object"
+
+    try:
+        # Point region discovery at our endpoint over plain HTTP with
+        # path-style addressing, so the host stays 127.0.0.1 and the HEAD
+        # lands on "/".
+        run_command(
+            f"""
+            CREATE OR REPLACE SECRET region_poison_endpoint (
+                TYPE S3,
+                KEY_ID 'AKIAIOSFODNN7EXAMPLE',
+                SECRET 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+                SCOPE 's3://{bucket}',
+                ENDPOINT '127.0.0.1:{port}',
+                USE_SSL false,
+                URL_STYLE 'path'
+            );
+            """,
+            pgduck_conn,
+        )
+        pgduck_conn.commit()
+
+        # Ensure we exercise GetBucketRegionFromS3 rather than a cached entry
+        # left by an earlier test on this module-scoped connection.
+        run_command(f"SELECT pg_lake_clear_region_cache('{url}')", pgduck_conn)
+
+        region = run_query(
+            f"SELECT pg_lake_get_bucket_region('{url}') AS region",
+            pgduck_conn,
+        )[0]["region"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+        run_command(
+            "DROP SECRET IF EXISTS region_poison_endpoint",
+            pgduck_conn,
+            raise_error=False,
+        )
+        pgduck_conn.commit()
+
+    # The probe has to have reached us, or the header under test was never
+    # served in the first place.
+    assert hits, (
+        "region discovery never contacted the local endpoint, so this test did "
+        "not exercise the x-amz-bucket-region path at all"
+    )
+
+    # The value must not be returned, and must not be cached.
+    assert region != poison, f"invalid x-amz-bucket-region {region!r} was accepted"
+
+    # Only a plain region name, or an empty result meaning "no usable region",
+    # is acceptable here.
+    assert region == "" or re.fullmatch(
+        r"[a-z0-9]+(-[a-z0-9]+)*", region
+    ), f"region discovery returned a value that is not a region: {region!r}"
+
+
+def test_direct_s3_region_override_is_rejected(pgduck_conn):
+    """A region set directly in the URL as ?s3_region= must be refused too.
+
+    That value skips region discovery, since RegionAwareS3FileSystem passes an
+    explicit-region URL straight to the underlying S3 file system, so
+    RewriteAmazonEndpointForRegion is what has to check it. No s3_endpoint
+    override is given here, which keeps the endpoint on *.amazonaws.com so the
+    region rewrite is the path exercised.
+    """
+    poison = "attacker.example/evil"
+
+    # glob() reaches PgLakeS3FileSystem::List, one of the two sites that rewrite
+    # an .amazonaws.com endpoint to s3.<region>.amazonaws.com.
+    url = f"s3://region-poison-victim/**?s3_region={poison}"
+
+    error = run_command(
+        f"SELECT count(*) FROM glob('{url}')",
+        pgduck_conn,
+        raise_error=False,
+    )
+    pgduck_conn.rollback()
+
+    # The region has to be refused with a validation error, before any request
+    # is built from it. Without the check the statement still fails, but with a
+    # connection error naming the host the region was formatted into, which is
+    # what the second assertion looks for.
+    assert error is not None and "invalid S3 region" in error, (
+        "an ?s3_region= value that is not a region was not rejected before "
+        f"endpoint construction; got: {error!r}"
+    )
+    assert (
+        error is None or "s3.attacker.example" not in error
+    ), f"the region was formatted into the endpoint host: {error!r}"
+
+
 def test_pg_lake_remove_file_azure(azure, pgduck_conn):
     """Only S3 has a batch delete API, so every other back end takes the fallback
     that removes one file at a time through the file system the ClientContext hands
@@ -532,3 +741,153 @@ def test_pg_lake_remove_file_azure(azure, pgduck_conn):
     assert list(azure.list_blobs(name_starts_with=f"{prefix}/")) == []
 
     pgduck_conn.rollback()
+
+
+def _moto_s3_secret(name, key_id, secret, server, scope):
+    return f"""
+        CREATE OR REPLACE SECRET {name} (
+            TYPE S3, KEY_ID '{key_id}', SECRET '{secret}',
+            REGION '{server.region}', ENDPOINT '{server.endpoint}',
+            SCOPE '{scope}',
+            URL_STYLE 'path', USE_SSL false
+        );
+        """
+
+
+def test_batch_delete_signs_with_the_objects_own_secret(
+    enforcing_s3_server, pgduck_conn
+):
+    """A batch delete has to be signed with the credentials its objects resolve
+    to, not with the ones the bucket resolves to.
+
+    The keys of a DeleteObjects request travel in the body of a POST to the
+    bucket, so the bucket is the only URL the request itself names. But DuckDB
+    selects a secret by longest matching URL prefix, and a secret scoped to a
+    prefix inside the bucket does not match the bucket URL -- so reading the
+    credentials from there picks up whatever covers the bucket as a whole, and
+    the delete is refused even though the caller holds a credential for exactly
+    the objects it is deleting.
+
+    The bucket-wide secret here is the one that must not be chosen: its user can
+    only reach a sibling prefix."""
+    server = enforcing_s3_server
+    prefix = "delete_objects_prefix_scope"
+    keys = [f"{prefix}/data/{name}.parquet" for name in ("a", "b", "c")]
+
+    for key in keys:
+        server.client().put_object(Bucket=server.bucket, Key=key, Body=b"x")
+
+    scoped_key_id, scoped_secret = server.create_bucket_user("delete_prefix_scoped")
+    # deliberately powerless over the objects above
+    bucket_key_id, bucket_secret = server.create_scoped_user(
+        "delete_bucket_wide", [f"{prefix}_elsewhere"], actions=("s3:DeleteObject",)
+    )
+
+    create_secrets = _moto_s3_secret(
+        "deletebucketwide",
+        bucket_key_id,
+        bucket_secret,
+        server,
+        f"s3://{server.bucket}",
+    ) + _moto_s3_secret(
+        "deleteprefixscoped",
+        scoped_key_id,
+        scoped_secret,
+        server,
+        f"s3://{server.bucket}/{prefix}",
+    )
+
+    values = ", ".join(f"('s3://{server.bucket}/{key}')" for key in keys)
+    server.enforce()
+
+    try:
+        perform_query(create_secrets, pgduck_conn)
+        results = run_query(
+            f"SELECT count(*) AS removed FROM (VALUES {values}) removals(path) "
+            "WHERE pg_lake_remove_file(path)",
+            pgduck_conn,
+        )
+        assert results[0]["removed"] == len(keys)
+        assert list_objects(server.client(), server.bucket, prefix) == []
+    finally:
+        pgduck_conn.rollback()
+        server.relax()
+        perform_query(
+            "DROP SECRET IF EXISTS deletebucketwide; "
+            "DROP SECRET IF EXISTS deleteprefixscoped",
+            pgduck_conn,
+        )
+        pgduck_conn.rollback()
+
+
+def test_batch_delete_does_not_share_one_secret_across_scopes(
+    enforcing_s3_server, pgduck_conn
+):
+    """One bucket can hold several prefixes with a secret of their own, so the
+    first object's secret is not necessarily the right one for the whole set: a
+    request only carries one signature, which means one request per credential.
+
+    The second prefix's secret here names a key that is not a principal at all,
+    so a request signed with it is refused. If both prefixes went out in one
+    request, signed from whichever object came first, that refusal would never
+    happen and the second prefix's objects would be deleted with the first
+    prefix's credentials."""
+    server = enforcing_s3_server
+    prefix = "delete_objects_two_scopes"
+    known_keys = [f"{prefix}/known/{name}.parquet" for name in ("a", "b")]
+    unknown_keys = [f"{prefix}/unknown/{name}.parquet" for name in ("a", "b")]
+
+    for key in known_keys + unknown_keys:
+        server.client().put_object(Bucket=server.bucket, Key=key, Body=b"x")
+
+    known_key_id, known_secret = server.create_bucket_user("delete_known_scope")
+
+    create_secrets = _moto_s3_secret(
+        "deleteknownscope",
+        known_key_id,
+        known_secret,
+        server,
+        f"s3://{server.bucket}/{prefix}/known",
+    ) + _moto_s3_secret(
+        "deleteunknownscope",
+        "AKIAUNKNOWNPRINCIPAL",
+        "no-such-secret",
+        server,
+        f"s3://{server.bucket}/{prefix}/unknown",
+    )
+
+    values = ", ".join(
+        f"('s3://{server.bucket}/{key}')" for key in known_keys + unknown_keys
+    )
+    server.enforce()
+
+    try:
+        perform_query(create_secrets, pgduck_conn)
+        error = run_command(
+            f"SELECT count(*) FROM (VALUES {values}) removals(path) "
+            "WHERE pg_lake_remove_file(path)",
+            pgduck_conn,
+            raise_error=False,
+        )
+        pgduck_conn.rollback()
+
+        assert error is not None, "the unknown principal's batch was not refused"
+        # moto rejects the signature of a list whose Prefix contains a slash,
+        # so list the whole prefix and split the keys here
+        remaining = list_objects(server.client(), server.bucket, prefix)
+
+        # the refused batch's objects are still there: they were never part of a
+        # request signed with the other prefix's credentials
+        assert set(unknown_keys) <= set(remaining), f"deleted anyway: {remaining}"
+
+        # and the batch whose credentials do work went through. Batches go out in
+        # path order, so that one ran before the refusal ended the statement.
+        assert set(known_keys).isdisjoint(remaining), f"not deleted: {remaining}"
+    finally:
+        server.relax()
+        perform_query(
+            "DROP SECRET IF EXISTS deleteknownscope; "
+            "DROP SECRET IF EXISTS deleteunknownscope",
+            pgduck_conn,
+        )
+        pgduck_conn.rollback()

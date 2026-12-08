@@ -31,6 +31,9 @@
 #include "pg_lake/util/s3_writer_utils.h"
 #include "pg_lake/util/string_utils.h"
 
+static List *FetchManifestEntries(IcebergManifest * manifest, ManifestEntryPredicateFn manifestEntryPredicateFn,
+								  bool pathOnly);
+
 /*
  * IsManifestEntryStatusScannable checks if the given manifest entry is scannable.
  */
@@ -42,7 +45,19 @@ IsManifestEntryStatusScannable(IcebergManifestEntry * manifestEntry)
 	 * snapshot. Deleted entries in data and delete manifests (those marked
 	 * with status "DELETED") are not used in a scan.
 	 */
-	return manifestEntry->status != ICEBERG_MANIFEST_ENTRY_STATUS_DELETED;
+	switch (manifestEntry->status)
+	{
+		case ICEBERG_MANIFEST_ENTRY_STATUS_ADDED:
+		case ICEBERG_MANIFEST_ENTRY_STATUS_EXISTING:
+			return true;
+		case ICEBERG_MANIFEST_ENTRY_STATUS_DELETED:
+			return false;
+		default:
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_EXCEPTION),
+					 errmsg("invalid Iceberg manifest entry status %d", manifestEntry->status)));
+	}
+	return false;
 }
 
 /*
@@ -52,6 +67,26 @@ IsManifestEntryStatusScannable(IcebergManifestEntry * manifestEntry)
 List *
 FetchManifestEntriesFromManifest(IcebergManifest * manifest, ManifestEntryPredicateFn manifestEntryPredicateFn)
 {
+	return FetchManifestEntries(manifest, manifestEntryPredicateFn, false);
+}
+
+
+/*
+ * FetchManifestEntryPathsFromManifest is FetchManifestEntriesFromManifest for
+ * callers that only list the data files; see ReadManifestEntryPaths for what
+ * the entries carry.
+ */
+List *
+FetchManifestEntryPathsFromManifest(IcebergManifest * manifest, ManifestEntryPredicateFn manifestEntryPredicateFn)
+{
+	return FetchManifestEntries(manifest, manifestEntryPredicateFn, true);
+}
+
+
+static List *
+FetchManifestEntries(IcebergManifest * manifest, ManifestEntryPredicateFn manifestEntryPredicateFn,
+					 bool pathOnly)
+{
 	if (manifest == NULL)
 	{
 		ereport(ERROR,
@@ -59,7 +94,9 @@ FetchManifestEntriesFromManifest(IcebergManifest * manifest, ManifestEntryPredic
 				 errmsg("manifest is NULL")));
 	}
 
-	List	   *manifestEntries = ReadManifestEntries(manifest->manifest_path);
+	List	   *manifestEntries = pathOnly
+		? ReadManifestEntryPaths(manifest->manifest_path, false)
+		: ReadManifestEntries(manifest->manifest_path, false);
 
 	List	   *filteredManifestEntries = NIL;
 

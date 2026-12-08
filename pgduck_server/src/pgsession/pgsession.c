@@ -68,6 +68,8 @@
  */
 #define TRANSMIT_PREFIX "transmit "
 #define TRANSMIT_PREFIX_LENGTH (strlen(TRANSMIT_PREFIX))
+#define TRANSMIT_BINARY_KEYWORD "binary"
+#define TRANSMIT_BINARY_KEYWORD_LENGTH (strlen(TRANSMIT_BINARY_KEYWORD))
 
 /*
  * Convenience macro for pgsession_handle_connection to terminate
@@ -86,6 +88,7 @@
 	((status) == DUCKDB_QUERY_ERROR ||			 \
 	 (status) == DUCKDB_TYPE_CONVERSION_ERROR || \
 	 (status) == DUCKDB_FATAL_ERROR || \
+	 (status) == DUCKDB_RESULT_TOO_LARGE_ERROR || \
 	 (status) == DUCKDB_OUT_OF_MEMORY_ERROR)
 
 #define IS_FATAL_DUCKDB_STATUS(status) \
@@ -103,6 +106,9 @@ static int	pgsession_send_cancellation_key(PGSession * pgSession, int cancellati
 static int	pgsession_send_server_version(PGSession * pgSession, const char *serverVersion);
 static int	pgsession_send_client_encoding(PGSession * pgSession, const char *clientEncoding);
 static int	pgsession_send_extra_float_digits(PGSession * pgSession, const char *extra_float_digits);
+static int	pgsession_send_parameter_status(PGSession * pgSession, const char *name,
+											const char *value);
+static int	pgsession_report_timezone(PGSession * pgSession);
 static int	pgsession_send_ready_for_query(PGSession * pgSession);
 static int	pgsession_init(PGSession * pgSession, PGClient * pgClient);
 static int	pgsession_destroy(PGSession * pgSession);
@@ -117,6 +123,8 @@ static int	process_bind_message(PGSession * pgSession, StringInfo inputMessage);
 static int	process_execute_message(PGSession * pgSession, StringInfo inputMessage);
 
 static bool is_transmit_query(const char *queryString);
+static const char *parse_transmit_prefix(const char *queryString,
+										 ResponseFormat * responseFormat);
 
 /* global flag on whether to exit on OOM */
 int			oom_is_fatal = true;
@@ -180,6 +188,11 @@ pgsession_handle_connection(void *input)
 	/* todo: should be configurable via CLI/configuration file */
 	check(pgsession_send_client_encoding(&pgSession, "UTF8"), pgSession, "failed to send server version");
 	check(pgsession_send_extra_float_digits(&pgSession, "1"), pgSession, "failed to send extra_float_digits");
+
+	if (pgSession.startupTimeZone != NULL)
+		duckdb_session_set_timezone(&pgSession.duckSession, pgSession.startupTimeZone);
+
+	check(pgsession_report_timezone(&pgSession), pgSession, "failed to send TimeZone");
 
 	bool		sendReadyForQuery = true;
 
@@ -276,11 +289,21 @@ pgsession_handle_connection(void *input)
 					 * duckdb_query_result_send_column_metadata() in
 					 * process_execute_message().
 					 */
-					char		describeType = pq_getmsgbyte(&inputMessage);
+					int			describeType = pq_getmsgbyte(&inputMessage);
+
+					if (describeType == EOF)
+						goto finally;
 
 					(void) describeType;
 
 					const char *preparedStmtName = pq_getmsgstring(&inputMessage);
+
+					if (preparedStmtName == NULL)
+					{
+						PGDUCK_SERVER_ERROR("could not read prepared statement name for connection %d",
+											pgSession.pgClient->clientSocket);
+						goto finally;
+					}
 
 					if (strlen(preparedStmtName) != 0)
 					{
@@ -385,26 +408,26 @@ process_query_message(PGSession * pgSession, StringInfo inputMessage)
 						QueryStringForLog(queryString, queryForLog,
 										  sizeof(queryForLog)));
 
-	ResponseFormat responseFormat = {
-		.isTransmit = is_transmit_query(queryString)
-	};
+	ResponseFormat responseFormat = {0};
 
-	if (responseFormat.isTransmit)
-	{
-		/* Skip the prefix by directly adding its length to the pointer */
-		queryString += TRANSMIT_PREFIX_LENGTH;
-	}
+	queryString = parse_transmit_prefix(queryString, &responseFormat);
 
 	char	   *errorMessage = NULL;
 	DuckDBStatus status = duckdb_session_run_command(&pgSession->duckSession, queryString,
 													 &responseFormat, &errorMessage);
 
+	if (responseFormat.targetTypeIds != NULL)
+		pfree(responseFormat.targetTypeIds);
+
 	if (status == DUCKDB_SUCCESS)
 	{
 		/*
 		 * We have completed query in duckdb_session_run_command() for success
-		 * cases, nothing to do left, wait for the next query.
+		 * cases, nothing to do left but to report a TimeZone that any of its
+		 * statements may have changed, then wait for the next query.
 		 */
+		if (!IsOK(pgsession_report_timezone(pgSession)))
+			return COMM_ERROR;
 	}
 	else if (IS_REPORTABLE_DUCKDB_ERROR(status))
 	{
@@ -417,6 +440,10 @@ process_query_message(PGSession * pgSession, StringInfo inputMessage)
 		/* we report the error above, but need to terminate afterwards */
 		if (IS_FATAL_DUCKDB_STATUS(status))
 			exit(EXIT_FAILURE);
+
+		/* a statement before the one that failed may have changed it */
+		if (IsOK(sentErrorMsg) && !IsOK(pgsession_report_timezone(pgSession)))
+			return COMM_ERROR;
 
 		return sentErrorMsg;
 	}
@@ -498,13 +525,9 @@ process_parse_message(PGSession * pgSession, StringInfo inputMessage)
 
 	const char *queryString = fullQueryString;
 
-	bool		isTransmit = is_transmit_query(queryString);
+	ResponseFormat parsedFormat = {0};
 
-	if (isTransmit)
-	{
-		/* Skip the prefix by directly adding its length to the pointer */
-		queryString = fullQueryString + TRANSMIT_PREFIX_LENGTH;
-	}
+	queryString = parse_transmit_prefix(fullQueryString, &parsedFormat);
 
 	/* we need the query string to survive for a bit longer */
 	char	   *queryStringCopy = pstrdup(queryString);
@@ -520,8 +543,11 @@ process_parse_message(PGSession * pgSession, StringInfo inputMessage)
 	pgSession->pgSessionPreparedStmt.state = PREPARED_STATEMENT_ALLOCATED;
 	pgSession->pgSessionPreparedStmt.queryString = queryStringCopy;
 
-	/* remember whether the query was prefixed with transmit */
-	pgSession->pgSessionPreparedStmt.responseFormat.isTransmit = isTransmit;
+	/*
+	 * remember whether the query was prefixed with transmit, the type ids are
+	 * freed when the prepared statement is deallocated
+	 */
+	pgSession->pgSessionPreparedStmt.responseFormat = parsedFormat;
 
 	bool		readFailed = false;
 
@@ -568,7 +594,7 @@ process_parse_message(PGSession * pgSession, StringInfo inputMessage)
 
 		char		queryForLog[QUERY_LOG_BUF_SIZE];
 
-		PGDUCK_SERVER_WARN("query from client %d failed during parse: %s; query: %.500s",
+		PGDUCK_SERVER_WARN("query from client %d failed during parse: %.4096s; query: %.500s",
 						   pgSession->pgClient->clientSocket,
 						   errorMessage,
 						   QueryStringForLog(queryStringCopy, queryForLog,
@@ -703,10 +729,14 @@ process_bind_message(PGSession * pgSession, StringInfo inputMessage)
 			 * duckdb_create_varchar() for now, as we are always passing the
 			 * parameter as text. This helps us to avoid the specialized type
 			 * bindings for now (e.g., duckdb_bind_int32()).
+			 *
+			 * The value is not NUL-terminated: the next parameter's length
+			 * follows it in the message.
 			 */
 			bindResult = duckdb_session_bind_varchar(&pgSession->duckSession,
 													 paramIndex + 1,
 													 paramValue,
+													 paramLen,
 													 &errorMessage);
 		}
 		else
@@ -714,6 +744,7 @@ process_bind_message(PGSession * pgSession, StringInfo inputMessage)
 			bindResult = duckdb_session_bind_varchar(&pgSession->duckSession,
 													 paramIndex + 1,
 													 NULL,
+													 0,
 													 &errorMessage);
 		}
 
@@ -723,7 +754,7 @@ process_bind_message(PGSession * pgSession, StringInfo inputMessage)
 
 			char		queryForLog[QUERY_LOG_BUF_SIZE];
 
-			PGDUCK_SERVER_WARN("query from client %d failed during bind: %s; query: %.500s",
+			PGDUCK_SERVER_WARN("query from client %d failed during bind: %.4096s; query: %.500s",
 							   pgSession->pgClient->clientSocket,
 							   errorMessage,
 							   QueryStringForLog(pgSession->pgSessionPreparedStmt.queryString,
@@ -845,7 +876,10 @@ process_execute_message(PGSession * pgSession, StringInfo inputMessage)
 
 	if (status == DUCKDB_SUCCESS)
 	{
-		/* all good, continue below */
+		/* a prepared statement is one statement, so only a SET changes it */
+		if (duckdb_session_prepared_is_set(&pgSession->duckSession) &&
+			!IsOK(pgsession_report_timezone(pgSession)))
+			return COMM_ERROR;
 	}
 	else if (IS_REPORTABLE_DUCKDB_ERROR(status))
 	{
@@ -879,6 +913,46 @@ process_execute_message(PGSession * pgSession, StringInfo inputMessage)
 
 
 /*
+ * PGDUCK_ENGINE_ERROR_PREFIX marks log lines that carry only a canned error
+ * class, so a log collector can match on the prefix alone and collect nothing
+ * else from this process.  The text after the prefix must always come from the
+ * fixed literal set in error_class_for_sqlstate -- never interpolate DuckDB
+ * text, a statement, a URL, or client identity into it.  Every other log line
+ * here may carry all of those.
+ */
+#define PGDUCK_ENGINE_ERROR_PREFIX "pgduck_engine_error: "
+
+/*
+ * error_class_for_sqlstate maps a SQLSTATE this server reports to a PII-free
+ * class.  Codes we do not map are "other", and NULL is one of them.
+ *
+ * NULL means no error type was recorded; pgsession_send_postgres_error reports
+ * it to the client as feature_not_supported, which is not a category worth a
+ * class of its own.
+ */
+static const char *
+error_class_for_sqlstate(const char *sqlState)
+{
+	if (sqlState == NULL)
+		return "other";
+
+	if (strcmp(sqlState, PGDUCK_SQLSTATE_OUT_OF_MEMORY) == 0)
+		return "out_of_memory";
+
+	if (strcmp(sqlState, PGDUCK_SQLSTATE_IO_ERROR) == 0)
+		return "io_error";
+
+	if (strcmp(sqlState, PGDUCK_SQLSTATE_INVALID_PARAMETER) == 0)
+		return "invalid_input";
+
+	if (strcmp(sqlState, PGDUCK_SQLSTATE_INTERNAL_ERROR) == 0)
+		return "internal_error";
+
+	return "other";
+}
+
+
+/*
  * sqlstate_for_status maps the statuses that are raised without a DuckDB error
  * type, so no SQLSTATE was recorded on the session. NULL leaves the default.
  */
@@ -889,6 +963,8 @@ sqlstate_for_status(DuckDBStatus status)
 	{
 		case DUCKDB_OUT_OF_MEMORY_ERROR:
 			return PGDUCK_SQLSTATE_OUT_OF_MEMORY;
+		case DUCKDB_RESULT_TOO_LARGE_ERROR:
+			return PGDUCK_SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
 		case DUCKDB_FATAL_ERROR:
 		case DUCKDB_INITIALIZATION_ERROR:
 		case DUCKDB_SESSION_INITIALIZATION_ERROR:
@@ -912,6 +988,13 @@ handle_pgsession_error_message(DuckDBStatus status, PGSession * pgSession, char 
 		sqlState = sqlstate_for_status(status);
 
 	pgSession->duckSession.errorSqlState = NULL;
+
+	/*
+	 * Every reportable status passes through here, including the fatal ones
+	 * the caller exits on, so one line here covers all of them.
+	 */
+	PGDUCK_SERVER_LOG(PGDUCK_ENGINE_ERROR_PREFIX "%s",
+					  error_class_for_sqlstate(sqlState));
 
 	switch (status)
 	{
@@ -949,6 +1032,11 @@ handle_pgsession_error_message(DuckDBStatus status, PGSession * pgSession, char 
 			 */
 			errorRes = pgsession_send_postgres_error(pgSession, ERROR,
 													 errorMessage != NULL ? errorMessage : "Unsupported type",
+													 sqlState);
+			break;
+		case DUCKDB_RESULT_TOO_LARGE_ERROR:
+			errorRes = pgsession_send_postgres_error(pgSession, ERROR,
+													 "result value or row exceeds the maximum message size of 1 GB",
 													 sqlState);
 			break;
 		case DUCKDB_OUT_OF_MEMORY_ERROR:
@@ -1109,6 +1197,57 @@ pgsession_send_extra_float_digits(PGSession * pgSession, const char *extra_float
 }
 
 /*
+ * pgsession_send_parameter_status sends a ParameterStatus message with the
+ * given name and value to the client.
+ */
+static int
+pgsession_send_parameter_status(PGSession * pgSession, const char *name,
+								const char *value)
+{
+	StringInfoData buf;
+
+	pq_beginmessage(&buf, 'S');
+	pq_sendstring(&buf, name);
+	pq_sendstring(&buf, value);
+
+	if (!IsOK(pq_endmessage(pgSession, &buf)))
+	{
+		return EOF;
+	}
+
+	return OK;
+}
+
+
+/*
+ * pgsession_report_timezone sends the TimeZone of the session's DuckDB
+ * connection in a ParameterStatus message when it starts and whenever it
+ * changed, as PostgreSQL reports its TimeZone.
+ */
+static int
+pgsession_report_timezone(PGSession * pgSession)
+{
+	char	   *timeZoneName = duckdb_session_get_timezone(&pgSession->duckSession);
+
+	if (timeZoneName == NULL)
+		return OK;
+
+	if (pgSession->reportedTimeZone != NULL &&
+		strcmp(pgSession->reportedTimeZone, timeZoneName) == 0)
+	{
+		pfree(timeZoneName);
+		return OK;
+	}
+
+	if (pgSession->reportedTimeZone != NULL)
+		pfree(pgSession->reportedTimeZone);
+
+	pgSession->reportedTimeZone = timeZoneName;
+
+	return pgsession_send_parameter_status(pgSession, "TimeZone", timeZoneName);
+}
+
+/*
  * pgsession_get_client_info is used to log the newly connected
  * client.
  *
@@ -1183,6 +1322,10 @@ static int
 pgsession_destroy(PGSession * pgSession)
 {
 	pg_free(pgSession->pqSendBuffer);
+	pg_free(pgSession->startupTimeZone);
+
+	if (pgSession->reportedTimeZone != NULL)
+		pfree(pgSession->reportedTimeZone);
 
 	/*
 	 * Clear the connection in the thread pool before disconnecting it, so
@@ -1210,6 +1353,14 @@ pgsession_prepared_statement_deallocate(PGSession * pgSession)
 	{
 		duckdb_session_destroy_prepare(&pgSession->duckSession);
 		pg_free(pgSession->pgSessionPreparedStmt.queryString);
+
+		ResponseFormat *responseFormat = &pgSession->pgSessionPreparedStmt.responseFormat;
+
+		if (responseFormat->targetTypeIds != NULL)
+			pfree(responseFormat->targetTypeIds);
+
+		memset(responseFormat, 0, sizeof(ResponseFormat));
+
 		pgSession->pgSessionPreparedStmt.state = PREPARED_STATEMENT_INVALID;
 	}
 }
@@ -1226,4 +1377,101 @@ static bool
 is_transmit_query(const char *queryString)
 {
 	return strncasecmp(queryString, TRANSMIT_PREFIX, TRANSMIT_PREFIX_LENGTH) == 0;
+}
+
+
+/*
+ * parse_transmit_prefix parses an optional "TRANSMIT " or
+ * "TRANSMIT BINARY (oid, ...) " prefix, sets the response format
+ * accordingly, and returns the remainder of the query string.
+ *
+ * The oids are the PostgreSQL types the client will use to read each result
+ * column. A malformed oid list is treated as a plain TRANSMIT, and the rest
+ * of the string is passed to DuckDB as is, which will then fail to parse.
+ */
+static const char *
+parse_transmit_prefix(const char *queryString, ResponseFormat * responseFormat)
+{
+	responseFormat->isTransmit = false;
+	responseFormat->targetTypeCount = 0;
+	responseFormat->targetTypeIds = NULL;
+	responseFormat->isBinary = false;
+
+	if (!is_transmit_query(queryString))
+		return queryString;
+
+	responseFormat->isTransmit = true;
+
+	const char *afterTransmit = queryString + TRANSMIT_PREFIX_LENGTH;
+	const char *cursor = afterTransmit;
+
+	while (isspace((unsigned char) *cursor))
+		cursor++;
+
+	if (strncasecmp(cursor, TRANSMIT_BINARY_KEYWORD, TRANSMIT_BINARY_KEYWORD_LENGTH) != 0)
+		return afterTransmit;
+
+	cursor += TRANSMIT_BINARY_KEYWORD_LENGTH;
+
+	while (isspace((unsigned char) *cursor))
+		cursor++;
+
+	if (*cursor != '(')
+		return afterTransmit;
+
+	cursor++;
+
+	/* count the oids to size the array, at most one per comma plus one */
+	int			maxTypeCount = 1;
+
+	for (const char *c = cursor; *c != '\0' && *c != ')'; c++)
+		if (*c == ',')
+			maxTypeCount++;
+
+	Oid		   *typeIds = palloc(sizeof(Oid) * maxTypeCount);
+	int			typeCount = 0;
+
+	while (true)
+	{
+		while (isspace((unsigned char) *cursor))
+			cursor++;
+
+		if (*cursor == ')' && typeCount == 0)
+			break;
+
+		if (!isdigit((unsigned char) *cursor) || typeCount == maxTypeCount)
+		{
+			pfree(typeIds);
+			return afterTransmit;
+		}
+
+		char	   *end = NULL;
+		unsigned long typeId = strtoul(cursor, &end, 10);
+
+		typeIds[typeCount++] = (Oid) typeId;
+		cursor = end;
+
+		while (isspace((unsigned char) *cursor))
+			cursor++;
+
+		if (*cursor == ',')
+		{
+			cursor++;
+			continue;
+		}
+
+		if (*cursor == ')')
+			break;
+
+		pfree(typeIds);
+		return afterTransmit;
+	}
+
+	/* skip the closing parenthesis */
+	cursor++;
+
+	responseFormat->targetTypeCount = typeCount;
+	responseFormat->targetTypeIds = typeIds;
+
+	return cursor;
 }

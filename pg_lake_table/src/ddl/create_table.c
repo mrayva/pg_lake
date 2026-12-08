@@ -27,6 +27,7 @@
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_foreign_server.h"
+#include "catalog/pg_foreign_table.h"
 #include "commands/dbcommands.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
@@ -69,10 +70,12 @@
 #include "pg_lake/util/rel_utils.h"
 #include "pg_lake/util/url_encode.h"
 #include "pg_lake/parsetree/options.h"
+#include "pg_lake/permissions/roles.h"
 #include "pg_lake/partitioning/partition_spec_catalog.h"
 #include "pg_lake/pgduck/client.h"
 #include "pg_lake/pgduck/map.h"
 #include "pg_lake/pgduck/numeric.h"
+#include "pg_lake/pgduck/query_engine.h"
 #include "pg_lake/pgduck/read_data.h"
 #include "pg_lake/pgduck/region.h"
 #include "pg_lake/pgduck/remote_storage.h"
@@ -82,6 +85,7 @@
 #include "pg_lake/object_store_catalog/object_store_catalog.h"
 #include "pg_lake/transaction/track_iceberg_metadata_changes.h"
 #include "pg_lake/rest_catalog/rest_catalog.h"
+#include "pg_lake/storage/storage_credentials.h"
 
 
 /* reserved column hook */
@@ -89,6 +93,8 @@ PgLakeIsReservedColumnNameHookType PgLakeIsReservedColumnNameHook = NULL;
 
 
 static bool IsCreateLakeTable(CreateForeignTableStmt *createStmt);
+static bool IsExternalEngineServerName(const char *serverName);
+static bool ProcessCreateExternalEngineTable(ProcessUtilityParams * params);
 static void AddLakeTableColumnDefinitions(CreateForeignTableStmt *createStmt);
 static bool IsJsonOrCSVBackedTable(PgLakeTableType tableType, List *options);
 static void ErrorIfUnsupportedColumnTypeForJsonOrCSVTables(List *columnDefList);
@@ -96,6 +102,9 @@ static void ErrorIfUsingGeometryWithoutSpatialAnalytics(List *columnDefList);
 static void ErrorIfUnsupportedLakeTable(CreateForeignTableStmt *createStmt);
 static void ErrorIfCreateForeignTableOnIcebergCatalog(CreateForeignTableStmt *createStmt);
 static void RecordIcebergCatalogServerDependency(Oid relationId, List *options);
+static char *ResolveWritableRestCatalogName(RestCatalogOptions * opts);
+static void SetIcebergTableLocationOption(Oid relationId, char *location);
+static bool LocationIsUnder(const char *location, const char *parent);
 static void ErrorIfWritableTableWithReservedColumnName(List *columnDefList, PgLakeTableType tableType);
 static void ErrorIfInvalidFilenameColumn(List *columnDefList);
 static bool IsConflictingColumnNameForReadParquet(const char *columnName);
@@ -388,6 +397,34 @@ ErrorIfCreateForeignTableOnIcebergCatalog(CreateForeignTableStmt *createStmt)
 
 
 /*
+ * ResolveWritableRestCatalogName picks the catalog prefix a new writable REST
+ * catalog table is created under: the server's catalog_name if set, else the
+ * prefix the catalog advertises on /v1/config, else the database name.
+ *
+ * The built-in pg_lake_rest_catalog skips discovery and always uses the
+ * database name, so its tables keep the layout they have always had.  A
+ * catalog that rejects /v1/config (Polaris or Lakekeeper without a warehouse)
+ * yields no prefix, which also falls back to the database name.
+ */
+static char *
+ResolveWritableRestCatalogName(RestCatalogOptions * opts)
+{
+	if (opts->catalogName != NULL)
+		return pstrdup(opts->catalogName);
+
+	if (!opts->isBuiltin)
+	{
+		char	   *advertisedPrefix = FetchRestCatalogConfigPrefix(opts);
+
+		if (advertisedPrefix != NULL)
+			return advertisedPrefix;
+	}
+
+	return get_database_name(MyDatabaseId);
+}
+
+
+/*
  * RecordIcebergCatalogServerDependency records a DEPENDENCY_NORMAL from
  * the iceberg table to its catalog server in pg_depend, so that
  * DROP SERVER is blocked while dependent tables exist (and
@@ -395,7 +432,7 @@ ErrorIfCreateForeignTableOnIcebergCatalog(CreateForeignTableStmt *createStmt)
  *
  * Both user-created iceberg_catalog servers and the three pre-created
  * built-in catalog servers get a dependency entry: the short reserved
- * names ('rest', 'postgres', 'object_store') are mapped to the
+ * names ('rest', 'snowflake', 'postgres', 'object_store') are mapped to the
  * corresponding built-in server (e.g. 'pg_lake_rest_catalog') via
  * ResolveCatalogServerName.
  */
@@ -454,10 +491,25 @@ ErrorIfUnsupportedLakeTable(CreateForeignTableStmt *createStmt)
 						errmsg("\"path\" option is required for regular "
 							   "pg_lake tables")));
 
-	if (!isWritable && !IsSupportedURL(path))
+	if (!isWritable && !IsSupportedURL(S3URLFromHadoopScheme(path)))
 	{
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("pg_lake_table: unsupported URL: \"%s\"", path)));
+	}
+	else if (!isWritable && S3URLFromHadoopScheme(path) != path)
+	{
+		/* only an Iceberg table reads s3a:// and s3n:// as s3:// */
+		CopyDataFormat format = DATA_FORMAT_INVALID;
+		CopyDataCompression compression = DATA_COMPRESSION_INVALID;
+
+		FindDataFormatAndCompression(GetPgLakeTableTypeViaServerName(createStmt->servername),
+									 path, options, &format, &compression);
+
+		if (format != DATA_FORMAT_ICEBERG)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("pg_lake_table: unsupported URL: \"%s\"", path),
+							errhint("s3a:// and s3n:// URLs are read as s3:// only in Iceberg tables; "
+									"use the s3:// URL.")));
 	}
 	else if (isWritable && !IsSupportedURL(location))
 	{
@@ -591,8 +643,9 @@ IsConflictingColumnNameForReadParquet(const char *columnName)
  * statements for creating pg_lake tables.
  *
  * Currently this code implements:
- * 1. Adding columns definitions to lake tables:
+ * 1. Adding columns definitions to lake tables and external engine tables:
  *   - CREATE FOREIGN TABLE name () SERVER pg_lake OPTIONS (path 's3://...')
+ *   - CREATE FOREIGN TABLE name () SERVER <pg_lake_remote server> OPTIONS (...)
  *
  * 2. CREATE TABLE USING syntax for iceberg tables:
  *   - CREATE TABLE name (<col_defs>) USING pg_lake_iceberg WITH (location = <>)
@@ -614,6 +667,10 @@ ProcessCreatePgLakeTable(ProcessUtilityParams * params, void *arg)
 		else if (IsPgLakeServerName(createStmt->servername))
 		{
 			return ProcessCreateLakeTable(params);
+		}
+		else if (IsExternalEngineServerName(createStmt->servername))
+		{
+			return ProcessCreateExternalEngineTable(params);
 		}
 	}
 	else if (IsA(plannedStmt->utilityStmt, CreateStmt))
@@ -671,6 +728,23 @@ ProcessCreateLakeTable(ProcessUtilityParams * params)
 	 */
 	if (createStmt->base.tableElts == NIL)
 	{
+		/*
+		 * Inferring the columns reads the file, which happens before
+		 * CreateForeignTable checks USAGE on the server and before the FDW
+		 * validator checks read access to the URL. Do both checks first.
+		 */
+		ForeignServer *server = GetForeignServerByName(createStmt->servername, false);
+		AclResult	aclresult = object_aclcheck(ForeignServerRelationId,
+												server->serverid,
+												GetUserId(),
+												ACL_USAGE);
+
+		if (aclresult != ACLCHECK_OK)
+			aclcheck_error(aclresult, OBJECT_FOREIGN_SERVER, server->servername);
+
+		CheckURLReadAccess(pathOption != NULL ?
+						   S3URLFromHadoopScheme(defGetString(pathOption)) : NULL);
+
 		AddLakeTableColumnDefinitions(createStmt);
 
 		/*
@@ -740,8 +814,8 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 		 * The pre-created built-in catalog servers (pg_lake_rest_catalog,
 		 * pg_lake_postgres_catalog, pg_lake_object_store_catalog) are
 		 * internal anchors and must not be addressable via the user-facing
-		 * catalog= option.  Users say catalog='rest' / 'postgres' /
-		 * 'object_store' and we map short -> long internally.
+		 * catalog= option.  Users say catalog='rest' / 'snowflake' /
+		 * 'postgres' / 'object_store' and we map short -> long internally.
 		 */
 		char	   *catalogVal = strVal(catalogOption->arg);
 
@@ -751,8 +825,9 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 					 errmsg("catalog name \"%s\" is reserved for an internal "
 							"pg_lake_iceberg catalog server",
 							catalogVal),
-					 errhint("Use catalog='%s', '%s', or '%s' instead.",
+					 errhint("Use catalog='%s', '%s', '%s', or '%s' instead.",
 							 REST_CATALOG_NAME,
+							 SNOWFLAKE_CATALOG_NAME,
 							 POSTGRES_CATALOG_NAME,
 							 OBJECT_STORE_CATALOG_NAME)));
 	}
@@ -817,6 +892,24 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 		 * demand from the external catalog.
 		 */
 		bool		hasExternalCatalogReadOnlyOption = HasReadOnlyOption(createStmt->options);
+
+		/*
+		 * Snowflake stores unquoted identifiers in uppercase, so a table
+		 * attached through catalog='snowflake' would otherwise need every
+		 * column quoted. Fold the inferred column names by default; an
+		 * explicit lowercase_column_names option, including false, wins.
+		 */
+		DefElem    *attachCatalogOption = GetOption(createStmt->options, "catalog");
+
+		if (hasExternalCatalogReadOnlyOption &&
+			createStmt->base.tableElts == NIL &&
+			attachCatalogOption != NULL &&
+			pg_strcasecmp(strVal(attachCatalogOption->arg), SNOWFLAKE_CATALOG_NAME) == 0 &&
+			!HasOption(createStmt->options, LOWERCASE_COLUMN_NAMES_OPTION))
+			createStmt->options =
+				lappend(createStmt->options,
+						makeDefElem(LOWERCASE_COLUMN_NAMES_OPTION,
+									(Node *) makeString("true"), -1));
 
 		if (hasExternalCatalogReadOnlyOption &&
 			GetOption(createStmt->options, "partition_by") != NULL)
@@ -902,11 +995,15 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 			RestCatalogOptions *opts =
 				ResolveRestCatalogOptions(catalogOptionValue);
 
-			ErrorIfRestNamespaceDoesNotExist(opts, catalogName, catalogNamespace);
-
 			RestCatalogLoadTableResult loadResult =
-				LoadTableFromRestCatalog(opts, catalogName, catalogNamespace,
-										 catalogTableName);
+				ResolveReadOnlyRestCatalogTable(opts, &catalogName,
+												&catalogNamespace,
+												&catalogTableName);
+
+			/* store the names that matched, which may be uppercase */
+			SetStringOptionValue(createStmt->options, "catalog_name", catalogName);
+			SetStringOptionValue(createStmt->options, "catalog_namespace", catalogNamespace);
+			SetStringOptionValue(createStmt->options, "catalog_table_name", catalogTableName);
 
 			metadataLocation = loadResult.metadataLocation;
 			catalogTableMetadata = loadResult.metadata;
@@ -924,15 +1021,15 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 		if (!hasExternalCatalogReadOnlyOption)
 		{
 			/*
-			 * Writable tables always derive catalog_name, catalog_namespace,
-			 * and catalog_table_name from the database name, schema name, and
-			 * table name.  Explicit catalog options on the table are
-			 * rejected, and the server must not have catalog_name set either,
-			 * since that would conflict with the derived values.
+			 * Writable tables derive catalog_namespace and catalog_table_name
+			 * from the schema and table name, and the catalog prefix from the
+			 * server unless catalog_name was supplied explicitly (including
+			 * by pg_dump). Namespace and table-name overrides remain
+			 * read-only.
 			 */
 			if (catalogNamespaceProvided != NULL ||
 				catalogTableNameProvided != NULL ||
-				catalogNameProvided != NULL)
+				(catalogNameProvided != NULL && !hasRestCatalogOption))
 			{
 				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 								errmsg("writable %s catalog iceberg tables do not "
@@ -944,12 +1041,27 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 				char	   *catalogOptionValue = GetStringOption(createStmt->options, "catalog", false);
 				RestCatalogOptions *opts =
 					ResolveRestCatalogOptions(catalogOptionValue);
+				char	   *writableCatalogName = catalogNameProvided != NULL ?
+					catalogNameProvided : ResolveWritableRestCatalogName(opts);
 
-				if (opts->catalogName != NULL)
+				if (writableCatalogName[0] == '\0')
 					ereport(ERROR,
 							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-							 errmsg("writable REST catalog tables cannot use a server "
-									"with catalog_name set")));
+							 errmsg("catalog_name must not be empty")));
+
+				/*
+				 * Store the prefix only when it is not the database name, so
+				 * tables on the default prefix behave exactly as before
+				 * (including following a database rename). Explicit prefixes,
+				 * including those replayed from pg_dump, are preserved as
+				 * given.
+				 */
+				if (catalogNameProvided == NULL &&
+					strcmp(writableCatalogName, get_database_name(MyDatabaseId)) != 0)
+					createStmt->options =
+						lappend(createStmt->options,
+								makeDefElem("catalog_name",
+											(Node *) makeString(writableCatalogName), -1));
 			}
 		}
 		else if (createStmt->base.tableElts == NIL && hasExternalCatalogReadOnlyOption)
@@ -961,11 +1073,17 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 			 * credentials: the relation does not exist yet, and credentials
 			 * are resolved per relation, so nothing can push a secret for it.
 			 */
-			List	   *dataFileColumns =
+			IcebergTableMetadata *metadata =
 				catalogTableMetadata != NULL ?
-				DescribeColumnsFromIcebergMetadata(ParseIcebergTableMetadata(catalogTableMetadata),
-												   false) :
-				DescribeColumnsFromIcebergMetadataURI(metadataLocation, false);
+				ParseIcebergTableMetadata(catalogTableMetadata) :
+				ReadIcebergTableMetadata(metadataLocation);
+
+			if (HasLowercaseColumnNamesOption(createStmt->options))
+				LowercaseIcebergTableMetadataNames(metadata);
+			TruncateIcebergTableMetadataNames(metadata, true);
+
+			List	   *dataFileColumns =
+				DescribeColumnsFromIcebergMetadata(metadata, false);
 
 			createStmt->base.tableElts = dataFileColumns;
 			MaybeConvertUnsupportedNumericColumnsToDouble(createStmt->base.tableElts);
@@ -1074,7 +1192,7 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 	 * now. We will replace the placeholder with the actual location at post
 	 * hook.
 	 */
-	if (locationOption == NULL && defaultLocationPrefix != NULL)
+	if (locationOption == NULL && (defaultLocationPrefix != NULL || hasRestCatalogOption))
 	{
 		DefElem    *defaultPlaceholder = makeDefElem("location", (Node *) makeString(DEFAULT_ICEBERG_LOCATION_PLACEHOLDER), -1);
 
@@ -1104,9 +1222,9 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 	/* Keep in sync with the read-only-table call above. */
 	RecordIcebergCatalogServerDependency(relationId, createStmt->options);
 
-	char	   *location;
+	char	   *location = NULL;
 
-	if (locationOption != NULL)
+	if (!hasRestCatalogOption && locationOption != NULL)
 	{
 		/*
 		 * We use GetWritableTableLocation rather than looking at the option
@@ -1116,7 +1234,7 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 
 		location = GetWritableTableLocation(relationId, &queryArguments);
 	}
-	else
+	else if (!hasRestCatalogOption)
 	{
 		/*
 		 * replace default placeholder uri with the actual default uri for the
@@ -1134,17 +1252,24 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 																  schemaName, tableName);
 	}
 
-	/* we do not allow non-empty locations */
-	ErrorIfLocationIsNotEmpty(location);
+	if (!hasRestCatalogOption)
+	{
+		ErrorIfLocationIsNotEmpty(location);
+		ErrorIfNotInManagedStorageRegion(location);
+	}
 
-	/* we currently only allow Iceberg tables in the managed storage region */
-	ErrorIfNotInManagedStorageRegion(location);
-
+	char	   *namespaceLocation = NULL;
 
 	if (hasRestCatalogOption)
 	{
 		/* here we only deal with writable rest catalog iceberg tables */
 		Assert(!HasReadOnlyOption(createStmt->options));
+
+		/*
+		 * Reject a conflicting transaction target before namespace or staging
+		 * calls.
+		 */
+		BindRelationToXactRestCatalog(relationId);
 
 		/*
 		 * For writable rest catalog iceberg tables, we register the namespace
@@ -1157,16 +1282,21 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 		 * the namespace registration will remain. We accept that tradeoff for
 		 * simplicity as re-registering an existing namespace is a no-op. For
 		 * a writable rest catalog iceberg table, the namespace is always the
-		 * table's schema name. Similarly, the catalog name is always the
-		 * database name. We normally encode that in GetRestCatalogName()
-		 * etc., but here we need to do it early before the table is created.
+		 * table's schema name.  The catalog prefix was resolved above and,
+		 * when it is not the database name, stored as catalog_name.
 		 */
 		char	   *catalogOptionValue = GetStringOption(createStmt->options, "catalog", false);
 		RestCatalogOptions *opts =
 			ResolveRestCatalogOptions(catalogOptionValue);
+		char	   *writableCatalogName =
+			GetStringOption(createStmt->options, "catalog_name", false);
 
-		RegisterNamespaceToRestCatalog(opts, get_database_name(MyDatabaseId),
-									   get_namespace_name(namespaceId));
+		if (writableCatalogName == NULL)
+			writableCatalogName = get_database_name(MyDatabaseId);
+
+		namespaceLocation =
+			RegisterNamespaceToRestCatalog(opts, writableCatalogName,
+										   get_namespace_name(namespaceId));
 	}
 
 	bool		hasRowIds = GetBoolOption(createStmt->options, "row_ids", false);
@@ -1182,38 +1312,6 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 	 * columnDefList is already the restricted list.
 	 */
 	Assert(list_length(GetRestrictedColumnDefList(columnDefList)) == list_length(columnDefList));
-
-
-	if (hasRestCatalogOption)
-	{
-		/* this code-path only deals with writable rest catalog tables */
-		Assert(!HasReadOnlyOption(createStmt->options));
-
-		/*
-		 * We have to start staging create table for writable rest catalog
-		 * tables here, because initial staging allows us to get the vended
-		 * credentials for this transaction. For example, if the rest catalog
-		 * table is created via CTAS, the CTAS command may need to read/write
-		 * data to S3 using the vended credentials. Also note that staging
-		 * consists of two steps: 1.
-		 * StartStagingCreateRestCatalogIcebergTable: which creates the table
-		 * in the rest catalog with a "staging" status. 2.
-		 * FinalizeStagingCreateRestCatalogIcebergTable: which finalizes the
-		 * table creation in the rest catalog after the local table creation
-		 * is successful in post-commit.
-		 */
-		StartStageRestCatalogIcebergTableCreate(relationId);
-
-		/*
-		 * Record the create table operation in the rest catalog. Note that
-		 * this is not the final registration of the table in the tx, we'll
-		 * update this record in
-		 * FinalizeStagingCreateRestCatalogIcebergTableCreate. We prefer to
-		 * record it here such if table is dropped before commit, we can track
-		 * the creation of the table properly.
-		 */
-		RecordRestCatalogRequestInTx(relationId, REST_CATALOG_CREATE_TABLE, "");
-	}
 
 
 	List	   *ddlOps = NIL;
@@ -1248,6 +1346,76 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 	ddlOps = lappend(ddlOps, partitionDDLOp);
 
 	ApplyDDLChanges(relationId, ddlOps);
+
+	if (hasRestCatalogOption)
+	{
+		/*
+		 * Field IDs and partition definitions now exist, but CTAS has not
+		 * written data yet. Stage with the real schema and a requested
+		 * location: the user's location option as given, as on other tables,
+		 * or else pg_lake's usual per-relation location, so a re-created
+		 * table never lands on a dropped table's files (Polaris otherwise
+		 * assigns a name-based path). The catalog may honor it, pick its own
+		 * (Nessie) or reject it, and the location it returns is what the
+		 * table uses from here on. Keep the UUID in the transaction's
+		 * metadata tracker for finalization at commit.
+		 */
+		char	   *requestedLocation = NULL;
+
+		if (locationOption != NULL)
+		{
+			/* GetWritableTableLocation cleans up the separator */
+			char	   *queryArguments = "";
+
+			requestedLocation = GetWritableTableLocation(relationId, &queryArguments);
+		}
+		else if (defaultLocationPrefix != NULL)
+		{
+			requestedLocation =
+				psprintf("%s/%s/%s/%s/%u", defaultLocationPrefix,
+						 URLEncodePath(get_database_name(MyDatabaseId)),
+						 URLEncodePath(createStmt->base.relation->schemaname),
+						 URLEncodePath(createStmt->base.relation->relname),
+						 relationId);
+
+			/*
+			 * Catalogs may only accept a table under the namespace location:
+			 * Polaris names it after the raw schema name while the path above
+			 * encodes it, and a location_prefix can sit outside the catalog's
+			 * storage. Then request the same unique tail under the namespace
+			 * location instead. Lakekeeper reports its warehouse root here,
+			 * so the tail keeps the database and schema.
+			 */
+			if (namespaceLocation != NULL &&
+				!LocationIsUnder(requestedLocation, namespaceLocation))
+				requestedLocation =
+					psprintf("%s/%s/%s/%s/%u",
+							 StripTrailingSlash(namespaceLocation, false),
+							 URLEncodePath(get_database_name(MyDatabaseId)),
+							 URLEncodePath(createStmt->base.relation->schemaname),
+							 URLEncodePath(createStmt->base.relation->relname),
+							 relationId);
+		}
+
+		RestCatalogStagedTable staged =
+			StartStageRestCatalogIcebergTableCreate(relationId,
+													GetDataFileSchemaForTable(relationId),
+													requestedLocation);
+
+		if (locationOption != NULL &&
+			strcmp(StripTrailingSlash(staged.location, false),
+				   StripTrailingSlash(requestedLocation, false)) != 0)
+			ereport(NOTICE,
+					(errmsg("REST catalog assigned location \"%s\" instead of the requested \"%s\"",
+							staged.location, requestedLocation),
+					 errdetail("The table uses the location assigned by the catalog.")));
+
+		SetIcebergTableLocationOption(relationId, staged.location);
+		RecordRestCatalogStagedTable(relationId, staged.uuid);
+		RecordRestCatalogRequestInTx(relationId, REST_CATALOG_CREATE_TABLE, "");
+		ErrorIfNotInManagedStorageRegion(staged.location);
+		ErrorIfLocationIsNotEmpty(staged.location);
+	}
 
 	/* signal that we already executed parent process utility */
 	return true;
@@ -1500,6 +1668,91 @@ EnsureCreateIcebergTableSupported(CreateStmt *createStmt)
 
 
 /*
+ * ProcessCreateExternalEngineTable handles
+ * - CREATE FOREIGN TABLE name () SERVER <pg_lake_remote server> OPTIONS (...)
+ *
+ * by filling in the column definitions based on the columns of the table on
+ * the query engine.
+ */
+static bool
+ProcessCreateExternalEngineTable(ProcessUtilityParams * params)
+{
+	CreateForeignTableStmt *createStmt =
+		(CreateForeignTableStmt *) params->plannedStmt->utilityStmt;
+
+	/* partitions and inheritors get their columns from their parents */
+	if (createStmt->base.tableElts != NIL ||
+		createStmt->base.partbound != NULL ||
+		createStmt->base.inhRelations != NIL)
+		return false;
+
+	/* let PostgreSQL skip a table that exists in the schema to create it in */
+	if (createStmt->base.if_not_exists)
+	{
+		RangeVar   *relation = createStmt->base.relation;
+		Oid			namespaceId = RangeVarGetCreationNamespace(relation);
+
+		if (OidIsValid(get_relname_relid(relation->relname, namespaceId)))
+			return false;
+	}
+
+	ForeignServer *server = GetForeignServerByName(createStmt->servername, false);
+	ForeignDataWrapper *foreignDataWrapper = GetForeignDataWrapper(server->fdwid);
+
+	/*
+	 * Before we connect to the engine, check what CREATE FOREIGN TABLE
+	 * checks: USAGE on the server, and the options of the table, which only
+	 * superusers can set, since they decide what the engine reads.
+	 */
+	AclResult	aclResult = object_aclcheck(ForeignServerRelationId, server->serverid,
+											GetUserId(), ACL_USAGE);
+
+	if (aclResult != ACLCHECK_OK)
+		aclcheck_error(aclResult, OBJECT_FOREIGN_SERVER, server->servername);
+
+	transformGenericOptions(ForeignTableRelationId, PointerGetDatum(NULL),
+							createStmt->options, foreignDataWrapper->fdwvalidator);
+
+	/* get a writable copy of the parse tree */
+	if (params->readOnlyTree)
+		createStmt = (CreateForeignTableStmt *) CopyUtilityStmt(params);
+
+	createStmt->base.tableElts =
+		DescribeColumnsForExternalEngineTable(server->serverid, createStmt->options);
+
+	/*
+	 * Rerun all DDL handlers. We will not re-enter this path since the
+	 * tableElts is no longer NIL.
+	 */
+	PgLakeCommonProcessUtility(params);
+	return true;
+}
+
+
+/*
+ * IsExternalEngineServerName returns whether the given server is a server of
+ * the pg_lake_remote foreign data wrapper.
+ */
+static bool
+IsExternalEngineServerName(const char *serverName)
+{
+	bool		missingOK = true;
+	ForeignServer *foreignServer = GetForeignServerByName(serverName, missingOK);
+
+	if (foreignServer == NULL)
+	{
+		/* server does not exist, let postgres handle it */
+		return false;
+	}
+
+	ForeignDataWrapper *foreignDataWrapper =
+		GetForeignDataWrapper(foreignServer->fdwid);
+
+	return strcmp(foreignDataWrapper->fdwname, PG_LAKE_REMOTE_FDW_NAME) == 0;
+}
+
+
+/*
  * IsCreateLakeTable returns whether the given CREATE FOREIGN TABLE statement
  * will create a lake table.
  */
@@ -1554,14 +1807,14 @@ AddLakeTableColumnDefinitions(CreateForeignTableStmt *createStmt)
 	DefElem    *pathOption = GetOption(options, "path");
 	char	   *path = pathOption != NULL ? defGetString(pathOption) : "";
 
-	Assert(IsSupportedURL(path));
+	Assert(IsSupportedURL(S3URLFromHadoopScheme(path)));
 
 	/* determine format & compression to make DESCRIBE more precise */
 	FindDataFormatAndCompression(tableType, path, options, &format, &compression);
 
 	List	   *dataFileColumns = DescribeColumnsForURL(path,
 														format, compression,
-														createStmt->options);
+														createStmt->options, true);
 
 	createStmt->base.tableElts = dataFileColumns;
 
@@ -1741,7 +1994,31 @@ SetIcebergTableLocationOptionFromDefaultPrefix(Oid relationId,
 					 URLEncodePath(databaseName), URLEncodePath(schemaName),
 					 URLEncodePath(tableName), relationId);
 
-	DefElem    *locationOption = makeDefElem("location", (Node *) makeString(location->data), -1);
+	SetIcebergTableLocationOption(relationId, location->data);
+	return location->data;
+}
+
+/*
+ * LocationIsUnder reports whether location is parent itself or a path below
+ * it, ignoring a trailing slash on parent.
+ */
+static bool
+LocationIsUnder(const char *location, const char *parent)
+{
+	size_t		parentLength = strlen(parent);
+
+	while (parentLength > 0 && parent[parentLength - 1] == '/')
+		parentLength--;
+
+	return strncmp(location, parent, parentLength) == 0 &&
+		(location[parentLength] == '\0' || location[parentLength] == '/');
+}
+
+
+static void
+SetIcebergTableLocationOption(Oid relationId, char *location)
+{
+	DefElem    *locationOption = makeDefElem("location", (Node *) makeString(location), -1);
 
 	locationOption->defaction = DEFELEM_SET;
 
@@ -1752,7 +2029,8 @@ SetIcebergTableLocationOptionFromDefaultPrefix(Oid relationId,
 
 	AlterTableStmt *alterTable = makeNode(AlterTableStmt);
 
-	alterTable->relation = makeRangeVar(schemaName, tableName, -1);
+	alterTable->relation = makeRangeVar(get_namespace_name(get_rel_namespace(relationId)),
+										get_rel_name(relationId), -1);
 	alterTable->objtype = OBJECT_FOREIGN_TABLE;
 	alterTable->cmds = list_make1(setLocationOptionCmd);
 
@@ -1762,14 +2040,12 @@ SetIcebergTableLocationOptionFromDefaultPrefix(Oid relationId,
 	plannedStmt->utilityStmt = (Node *) alterTable;
 
 	/*
-	 * Call regular ProcessUtility, because our hook is not yet ready to
-	 * process Iceberg table DDL, since the table is not yet in the Iceberg
-	 * catalog.
+	 * This internal CREATE-time assignment bypasses our ALTER immutability
+	 * guard, while still running the foreign-table option validator.
 	 */
 	standard_ProcessUtility(plannedStmt, "ALTER FOREIGN TABLE", false,
 							PROCESS_UTILITY_QUERY, NULL, NULL, None_Receiver, NULL);
 
-	return location->data;
 }
 
 #if PG_VERSION_NUM >= 180000

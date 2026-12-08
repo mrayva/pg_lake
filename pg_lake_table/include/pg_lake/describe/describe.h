@@ -23,10 +23,11 @@
 
 extern PGDLLEXPORT List *DescribeColumnsForURL(char *url, CopyDataFormat format,
 											   CopyDataCompression compression,
-											   List *copyOptions);
-extern PGDLLEXPORT List *DescribeColumnsFromIcebergMetadataURI(char *uri, bool emitFilename);
+											   List *copyOptions, bool forTable);
 extern PGDLLEXPORT List *DescribeColumnsFromIcebergMetadata(IcebergTableMetadata * metadata,
 															bool emitFilename);
+extern PGDLLEXPORT List *DescribeColumnsForExternalEngineTable(Oid serverId,
+															   List *tableOptions);
 char	   *MakeSimpleColumnName(char *columnName, CopyDataFormat format);
 
 extern PGDLLEXPORT List *SniffCSVOptions(char *url, CopyDataCompression compression,

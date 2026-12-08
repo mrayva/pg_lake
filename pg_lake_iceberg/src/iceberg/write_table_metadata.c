@@ -22,6 +22,7 @@
 #include "miscadmin.h"
 
 #include "pg_lake/iceberg/api/table_metadata.h"
+#include "pg_lake/iceberg/catalog_log.h"
 #include "pg_lake/iceberg/metadata_spec.h"
 #include "pg_lake/json/json_reader.h"
 #include "pg_lake/json/json_utils.h"
@@ -64,12 +65,16 @@ WriteIcebergTableMetadataToJson(IcebergTableMetadata * metadata)
 	 * including the catalog that produced it.
 	 */
 	if (metadata->format_version != 2)
+	{
+		LogCatalogUnsupportedFormatVersion(metadata->format_version, true);
+
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot write iceberg metadata in format version %d",
 						metadata->format_version),
 				 errdetail("pg_lake writes iceberg format version 2."),
 				 errhint("Attach the table read-only to query it.")));
+	}
 
 	appendStringInfoString(command, "{");
 
@@ -224,30 +229,7 @@ AppendIcebergTableSchemas(StringInfo command, IcebergTableSchema * schemas, size
 
 	for (size_t i = 0; i < schemas_length; i++)
 	{
-		appendStringInfoString(command, "{");
-
-		/* append type */
-		appendJsonString(command, "type", schemas[i].type);
-		appendStringInfoString(command, ", ");
-
-		/* Append schema_id */
-		appendJsonInt32(command, "schema-id", schemas[i].schema_id);
-
-		if (schemas[i].identifier_field_ids_length > 0)
-		{
-			appendStringInfoString(command, ", ");
-			appendStringInfoString(command, "\"identifier-field-ids\":");
-			AppendIntArray(command, schemas[i].identifier_field_ids,
-						   schemas[i].identifier_field_ids_length);
-		}
-
-		/* Append fields */
-		appendStringInfoString(command, ", ");
-
-		appendStringInfoString(command, "\"fields\":");
-		AppendIcebergStructFields(command, schemas[i].fields, schemas[i].fields_length);
-
-		appendStringInfoString(command, "}");
+		AppendIcebergTableSchema(command, &schemas[i]);
 
 		if (i < schemas_length - 1)
 		{
@@ -256,6 +238,40 @@ AppendIcebergTableSchemas(StringInfo command, IcebergTableSchema * schemas, size
 	}
 
 	appendStringInfoString(command, "]");
+}
+
+
+/*
+ * AppendIcebergTableSchema appends a single schema, including its schema-id,
+ * as a JSON object. Manifests also carry it as their "schema" metadata.
+ */
+void
+AppendIcebergTableSchema(StringInfo command, IcebergTableSchema * schema)
+{
+	appendStringInfoString(command, "{");
+
+	/* append type */
+	appendJsonString(command, "type", schema->type);
+	appendStringInfoString(command, ", ");
+
+	/* Append schema_id */
+	appendJsonInt32(command, "schema-id", schema->schema_id);
+
+	if (schema->identifier_field_ids_length > 0)
+	{
+		appendStringInfoString(command, ", ");
+		appendStringInfoString(command, "\"identifier-field-ids\":");
+		AppendIntArray(command, schema->identifier_field_ids,
+					   schema->identifier_field_ids_length);
+	}
+
+	/* Append fields */
+	appendStringInfoString(command, ", ");
+
+	appendStringInfoString(command, "\"fields\":");
+	AppendIcebergStructFields(command, schema->fields, schema->fields_length);
+
+	appendStringInfoString(command, "}");
 }
 
 

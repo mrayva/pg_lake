@@ -17,14 +17,26 @@
 
 #include "postgres.h"
 #include "miscadmin.h"
+#include "access/genam.h"
+#include "access/htup_details.h"
+#include "access/table.h"
+#include "access/xact.h"
 #include "foreign/foreign.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_depend.h"
+#include "catalog/pg_foreign_server.h"
 #include "catalog/pg_foreign_table.h"
+#include "utils/fmgroids.h"
 
 
 #include "pg_lake/copy/copy_format.h"
 #include "pg_lake/parsetree/options.h"
 #include "pg_lake/util/catalog_type.h"
 #include "pg_lake/util/rel_utils.h"
+
+
+static Oid	GetLegacySnowflakeServerId(void);
+static bool RelationDependsOnServer(Oid relationId, Oid serverId);
 
 
 /*
@@ -108,14 +120,45 @@ HasReadOnlyOption(List *options)
 
 
 /*
+ * HasLowercaseColumnNamesOption returns true if the options enable
+ * lowercase_column_names.
+ */
+bool
+HasLowercaseColumnNamesOption(List *options)
+{
+	return GetBoolOption(options, LOWERCASE_COLUMN_NAMES_OPTION, false);
+}
+
+
+/*
+ * LowercasesColumnNames returns true if the relation is a read-only catalog
+ * table or a metadata-path table whose external column and struct field names
+ * are folded to lowercase.
+ */
+bool
+LowercasesColumnNames(Oid relationId)
+{
+	if (!IsPgLakeIcebergForeignTableById(relationId) &&
+		!IsPgLakeForeignTableById(relationId))
+		return false;
+
+	ForeignTable *foreignTable = GetForeignTable(relationId);
+
+	return HasLowercaseColumnNamesOption(foreignTable->options);
+}
+
+
+
+/*
  * IsCatalogOwnedByExtension returns true if the catalog name is one of
- * the reserved built-in names: 'rest', 'object_store', or 'postgres'.
- * Comparison is case-insensitive.
+ * the reserved built-in names: 'rest', 'snowflake', 'object_store', or
+ * 'postgres'.  Comparison is case-insensitive.
  */
 bool
 IsCatalogOwnedByExtension(const char *catalog)
 {
 	return pg_strcasecmp(catalog, REST_CATALOG_NAME) == 0 ||
+		pg_strcasecmp(catalog, SNOWFLAKE_CATALOG_NAME) == 0 ||
 		pg_strcasecmp(catalog, OBJECT_STORE_CATALOG_NAME) == 0 ||
 		pg_strcasecmp(catalog, POSTGRES_CATALOG_NAME) == 0;
 }
@@ -123,8 +166,8 @@ IsCatalogOwnedByExtension(const char *catalog)
 
 /*
  * IsRestCatalog returns true if the catalog name identifies a REST catalog.
- * This includes the built-in 'rest' literal and any user-created
- * iceberg_catalog server whose TYPE is 'rest'.
+ * This includes the built-in 'rest' literal, the 'snowflake' alias, and
+ * any user-created iceberg_catalog server whose TYPE is 'rest'.
  *
  * The internal built-in server names (e.g. "pg_lake_rest_catalog") are
  * deliberately rejected: they are implementation details and must not be
@@ -138,7 +181,8 @@ IsRestCatalog(const char *catalog)
 	if (catalog == NULL)
 		return false;
 
-	if (pg_strcasecmp(catalog, REST_CATALOG_NAME) == 0)
+	if (pg_strcasecmp(catalog, REST_CATALOG_NAME) == 0 ||
+		pg_strcasecmp(catalog, SNOWFLAKE_CATALOG_NAME) == 0)
 		return true;
 
 	if (IsBuiltinCatalogServerName(catalog))
@@ -170,8 +214,11 @@ IsRestCatalog(const char *catalog)
  * ResolveCatalogServerName maps a user-facing catalog identifier to the
  * actual pg_foreign_server.srvname.
  *
- * For the three reserved short names ('postgres', 'object_store', 'rest')
- * the result is the corresponding pre-created built-in server name.
+ * For the four reserved short names ('postgres', 'object_store', 'rest',
+ * 'snowflake') the result is the corresponding pre-created built-in
+ * server name.  'snowflake' is an alias for 'rest', and is ambiguous while
+ * an iceberg_catalog server created under that name before it became
+ * reserved still exists.
  * Any other input is returned unchanged (user-created server names match
  * their catalog= option value verbatim).
  *
@@ -184,6 +231,20 @@ ResolveCatalogServerName(const char *catalog)
 	if (catalog == NULL)
 		return NULL;
 
+	if (pg_strcasecmp(catalog, SNOWFLAKE_CATALOG_NAME) == 0)
+	{
+		if (OidIsValid(GetLegacySnowflakeServerId()))
+			ereport(ERROR,
+					(errcode(ERRCODE_AMBIGUOUS_PARAMETER),
+					 errmsg("catalog '%s' is ambiguous", SNOWFLAKE_CATALOG_NAME),
+					 errdetail("iceberg_catalog server \"%s\" was created before "
+							   "'%s' became an alias for the built-in REST catalog.",
+							   SNOWFLAKE_CATALOG_NAME, SNOWFLAKE_CATALOG_NAME),
+					 errhint("Use catalog '%s' for the built-in REST catalog.",
+							 REST_CATALOG_NAME)));
+
+		return PG_LAKE_REST_CATALOG_SERVER_NAME;
+	}
 	if (pg_strcasecmp(catalog, REST_CATALOG_NAME) == 0)
 		return PG_LAKE_REST_CATALOG_SERVER_NAME;
 	if (pg_strcasecmp(catalog, POSTGRES_CATALOG_NAME) == 0)
@@ -192,6 +253,98 @@ ResolveCatalogServerName(const char *catalog)
 		return PG_LAKE_OBJECT_STORE_CATALOG_SERVER_NAME;
 
 	return catalog;
+}
+
+
+/*
+ * ResolveRelationCatalogServerName is ResolveCatalogServerName for an
+ * existing table.  A table created with catalog='snowflake' before the name
+ * became reserved depends on the user's server of that name and keeps using
+ * it, while tables created through the alias depend on the built-in server.
+ */
+const char *
+ResolveRelationCatalogServerName(Oid relationId, const char *catalog)
+{
+	if (catalog != NULL && pg_strcasecmp(catalog, SNOWFLAKE_CATALOG_NAME) == 0)
+	{
+		Oid			legacyServerId = GetLegacySnowflakeServerId();
+
+		if (OidIsValid(legacyServerId))
+			return RelationDependsOnServer(relationId, legacyServerId) ?
+				SNOWFLAKE_CATALOG_NAME : PG_LAKE_REST_CATALOG_SERVER_NAME;
+	}
+
+	return ResolveCatalogServerName(catalog);
+}
+
+
+/*
+ * GetLegacySnowflakeServerId returns the OID of a user-created
+ * iceberg_catalog server named 'snowflake', or InvalidOid if there is none.
+ * CREATE SERVER rejects the name now, so such a server predates the alias.
+ */
+static Oid
+GetLegacySnowflakeServerId(void)
+{
+	if (!IsTransactionState())
+		return InvalidOid;
+
+	bool		missingOK = true;
+	ForeignServer *server = GetForeignServerByName(SNOWFLAKE_CATALOG_NAME,
+												   missingOK);
+
+	if (server == NULL)
+		return InvalidOid;
+
+	ForeignDataWrapper *fdw = GetForeignDataWrapper(server->fdwid);
+
+	if (strcmp(fdw->fdwname, ICEBERG_CATALOG_FDW_NAME) != 0)
+		return InvalidOid;
+
+	return server->serverid;
+}
+
+
+/*
+ * RelationDependsOnServer returns whether pg_depend records that the
+ * relation depends on the given foreign server.
+ */
+static bool
+RelationDependsOnServer(Oid relationId, Oid serverId)
+{
+	Relation	pgDependRel = table_open(DependRelationId, AccessShareLock);
+	ScanKeyData scanKey[2];
+
+	ScanKeyInit(&scanKey[0],
+				Anum_pg_depend_classid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(RelationRelationId));
+	ScanKeyInit(&scanKey[1],
+				Anum_pg_depend_objid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(relationId));
+
+	SysScanDesc scanDesc = systable_beginscan(pgDependRel, DependDependerIndexId,
+											  true, NULL, 2, scanKey);
+	bool		dependsOnServer = false;
+	HeapTuple	tuple;
+
+	while (HeapTupleIsValid(tuple = systable_getnext(scanDesc)))
+	{
+		Form_pg_depend dependForm = (Form_pg_depend) GETSTRUCT(tuple);
+
+		if (dependForm->refclassid == ForeignServerRelationId &&
+			dependForm->refobjid == serverId)
+		{
+			dependsOnServer = true;
+			break;
+		}
+	}
+
+	systable_endscan(scanDesc);
+	table_close(pgDependRel, AccessShareLock);
+
+	return dependsOnServer;
 }
 
 

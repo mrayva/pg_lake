@@ -38,6 +38,7 @@
 #include "pg_lake/rest_catalog/rest_catalog.h"
 #include "pg_lake/util/catalog_type.h"
 #include "pg_lake/util/string_utils.h"
+#include "pg_lake/util/url_encode.h"
 
 
 /* determined by GUC */
@@ -86,6 +87,10 @@ ResolveRestCatalogBaseUri(const char *endpoint)
  *   Lakekeeper -- prefix is a UUID the user cannot easily predict
  *   Nessie     -- prefix is the repository name
  *
+ * Polaris and Lakekeeper reject the request with 400 unless it names a
+ * warehouse, so when the server sets the warehouse option it is sent as the
+ * spec's ?warehouse= query parameter.
+ *
  * Returns a palloc'd string, or NULL when:
  *   - the endpoint is unreachable or returns a non-200 status, or
  *   - the response carries neither overrides.prefix nor defaults.prefix.
@@ -97,8 +102,28 @@ char *
 FetchRestCatalogConfigPrefix(RestCatalogOptions * opts)
 {
 	char	   *configUrl = psprintf(REST_CATALOG_CONFIG, opts->baseUri);
+
+	if (opts->warehouse != NULL)
+	{
+		/* URLEncodePath leaves '%' alone, so escape it first */
+		StringInfoData escaped;
+
+		initStringInfo(&escaped);
+		for (const char *cursor = opts->warehouse; *cursor; cursor++)
+		{
+			if (*cursor == '%')
+				appendStringInfoString(&escaped, "%25");
+			else
+				appendStringInfoChar(&escaped, *cursor);
+		}
+
+		configUrl = psprintf("%s?warehouse=%s", configUrl,
+							 URLEncodePath(escaped.data));
+	}
+
 	List	   *headers = GetHeadersWithAuth(opts);
-	HttpResult	hr = SendRequestToRestCatalog(opts, HTTP_GET, configUrl, NULL, headers);
+	HttpResult	hr = SendRequestToRestCatalog(opts, REST_CATALOG_OP_CONFIG, HTTP_GET, configUrl,
+											  NULL, headers);
 
 	if (hr.status != 200)
 		return NULL;
@@ -243,6 +268,17 @@ ValidateRestCatalogOptions(const RestCatalogOptions * opts,
 	 * user-created server must still produce its own credentials.
 	 */
 	if (isBuiltin && RestCatalogAuthProviderIsRegistered())
+		return;
+
+	/*
+	 * "none" is an explicit operator choice to talk to an unauthenticated
+	 * REST catalog (e.g. a Lakekeeper or Nessie instance run without OAuth
+	 * for local development/testing).  Unlike the provider bypass above, this
+	 * applies to both the built-in catalog and user-created servers -- there
+	 * is no credential surface to defer to either way, so skipping the check
+	 * here is final, not deferred.
+	 */
+	if (opts->authType == REST_CATALOG_AUTH_TYPE_NONE)
 		return;
 
 	bool		missingSecret = (opts->clientSecret == NULL || opts->clientSecret[0] == '\0');
@@ -420,7 +456,9 @@ GetRestCatalogOptionsForRelation(Oid relationId)
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("catalog option is not set for relation %u", relationId)));
 
-	return ResolveRestCatalogOptions(catalog);
+	const char *serverName = ResolveRelationCatalogServerName(relationId, catalog);
+
+	return BuildRestCatalogOptionsFromServer(serverName, catalog);
 }
 
 
@@ -440,7 +478,10 @@ GetRestCatalogServerIdForRelation(Oid relationId)
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("catalog option is not set for relation %u", relationId)));
 
-	return ResolveRestCatalogServerId(catalog);
+	const char *serverName = ResolveRelationCatalogServerName(relationId, catalog);
+	ForeignServer *server = GetForeignServerByName(serverName, false);
+
+	return server->serverid;
 }
 
 
@@ -500,6 +541,7 @@ CopyRestCatalogOptions(MemoryContext dst, const RestCatalogOptions * src)
 	copy->scope = src->scope ? pstrdup(src->scope) : NULL;
 	copy->locationPrefix = src->locationPrefix ? pstrdup(src->locationPrefix) : NULL;
 	copy->catalogName = src->catalogName ? pstrdup(src->catalogName) : NULL;
+	copy->warehouse = src->warehouse ? pstrdup(src->warehouse) : NULL;
 	copy->authType = src->authType;
 	copy->enableVendedCredentials = src->enableVendedCredentials;
 	copy->isBuiltin = src->isBuiltin;

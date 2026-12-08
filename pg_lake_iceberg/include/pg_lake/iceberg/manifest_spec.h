@@ -168,6 +168,13 @@ typedef struct IcebergManifest
  */
 typedef struct DataFile
 {
+	/*
+	 * Read-time context inherited from the enclosing manifest, not
+	 * serialized.
+	 */
+	int64_t		data_sequence_number;
+	int32_t		partition_spec_id;
+
 	IcebergDataFileContentType content;
 
 	const char *file_path;
@@ -232,8 +239,10 @@ typedef struct IcebergManifestEntry
 	DataFile	data_file;
 }			IcebergManifestEntry;
 
-extern List *ReadIcebergManifests(const char *manifestListPath);
-extern PGDLLEXPORT List *ReadManifestEntries(const char *manifestPath);
+extern List *ReadIcebergManifests(const char *manifestListPath, bool forWrite);
+extern PGDLLEXPORT List *ReadManifestEntries(const char *manifestPath, bool forWrite);
+extern List *ReadManifestEntryPaths(const char *manifestPath, bool forWrite);
 
 extern PGDLLEXPORT void WriteIcebergManifestList(const char *manifestListPath, List *manifests);
-extern PGDLLEXPORT void WriteIcebergManifest(const char *manifestPath, List *manifestEntries);
+extern PGDLLEXPORT void WriteIcebergManifest(const char *manifestPath, List *manifestEntries,
+											 List *metadataEntries);

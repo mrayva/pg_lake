@@ -17,12 +17,14 @@
 
 #include "postgres.h"
 #include "utils/hsearch.h"
+#include "utils/lsyscache.h"
 #include "access/xact.h"
 #include "common/int.h"
 #include "utils/memutils.h"
 
 #include "pg_lake/cleanup/in_progress_files.h"
 #include "pg_lake/data_file/data_files.h"
+#include "pg_lake/extensions/pg_lake_engine.h"
 #include "pg_lake/fdw/data_file_stats_catalog.h"
 #include "pg_lake/fdw/data_files_catalog.h"
 #include "pg_lake/fdw/partition_transform.h"
@@ -89,6 +91,9 @@ typedef struct RestCatalogRequestPerTable
 /* GUC: see pg_lake_table.commit_time_analyze_threshold in init.c. */
 int			CommitTimeCatalogAnalyzeThreshold = 1000;
 
+/* GUC: see pg_lake_table.enable_append_only_commit_fast_path in init.c. */
+bool		EnableAppendOnlyCommitFastPath = true;
+
 static void ApplyTrackedIcebergMetadataChanges(bool isVerbose);
 static void RecordIcebergMetadataOperation(Oid relationId, TableMetadataOperationType operationType);
 static void InitTableMetadataTrackerHashIfNeeded(void);
@@ -104,6 +109,12 @@ static List *FindNewPartitionSpecsSinceMetadata(HTAB *currentSpecs, IcebergTable
 static IcebergTableMetadata * GetLastPushedIcebergMetadata(const TableMetadataOperationTracker * opTracker);
 static List *GetDataFileMetadataOperations(const TableMetadataOperationTracker * opTracker,
 										   List *allTransforms);
+static List *GetAddedOnlyDataFileMetadataOperations(const TableMetadataOperationTracker * opTracker,
+													List *allTransforms);
+#ifdef USE_ASSERT_CHECKING
+static void AssertAddedOnlyOperationsMatchDiff(const TableMetadataOperationTracker * opTracker,
+											   List *allTransforms, List *metadataOperations);
+#endif
 static TableMetadataOperation * CopyAddDataFileOperation(const TableDataFile * dataFile);
 static List *GetDDLMetadataOperations(const TableMetadataOperationTracker * opTracker);
 static void DeleteInProgressAddedFiles(Oid relationId, List *addedFiles);
@@ -134,9 +145,187 @@ typedef struct PgLakeXactRestCatalogContext
 	HTAB	   *requestsHash;
 	MemoryContext commitContext;
 	RestCatalogOptions *catalogOpts;
+	char	   *catalogName;	/* REST prefix every table in this transaction
+								 * commits under, or NULL before the first
+								 * table binds */
 }			PgLakeXactRestCatalogContext;
 
 static PgLakeXactRestCatalogContext * PgLakeXactRestCatalog = NULL;
+
+typedef struct IcebergSubXactState
+{
+	SubTransactionId subid;
+	HTAB	   *trackedOperations;
+	PgLakeXactRestCatalogContext *restCatalog;
+	struct IcebergSubXactState *previous;
+}			IcebergSubXactState;
+
+static IcebergSubXactState * IcebergSubXactStates = NULL;
+
+/* Values in these hashes own immutable strings/requests in TopTransactionContext. */
+static HTAB *
+CopyMetadataHash(HTAB *source, Size entrySize, bool restRequests)
+{
+	if (source == NULL)
+		return NULL;
+
+	HASHCTL		ctl = {0};
+
+	ctl.keysize = sizeof(Oid);
+	ctl.entrysize = entrySize;
+	ctl.hash = oid_hash;
+	ctl.hcxt = TopTransactionContext;
+	HTAB	   *copy = hash_create("Iceberg subtransaction state", 32, &ctl,
+								   HASH_ELEM | HASH_FUNCTION | HASH_CONTEXT);
+	HASH_SEQ_STATUS scan;
+	void	   *entry;
+
+	hash_seq_init(&scan, source);
+	while ((entry = hash_seq_search(&scan)) != NULL)
+	{
+		void	   *copiedEntry = hash_search(copy, entry, HASH_ENTER, NULL);
+
+		memcpy(copiedEntry, entry, entrySize);
+		if (restRequests)
+		{
+			RestCatalogRequestPerTable *request = copiedEntry;
+
+			request->tableModifyRequests = list_copy(request->tableModifyRequests);
+		}
+	}
+	return copy;
+}
+
+/*
+ * Free a REST context version that is no longer reachable.  The lists were
+ * list_copy'd per version, but their request elements are shared, so only the
+ * cells are freed.  commitContext is shared between versions unless the
+ * context was first created inside the subtransaction being discarded.
+ */
+static void
+FreeRestCatalogContextVersion(PgLakeXactRestCatalogContext * restCatalog,
+							  bool ownsCommitContext)
+{
+	if (restCatalog == NULL)
+		return;
+
+	if (restCatalog->requestsHash != NULL)
+	{
+		HASH_SEQ_STATUS scan;
+		RestCatalogRequestPerTable *request;
+
+		hash_seq_init(&scan, restCatalog->requestsHash);
+		while ((request = hash_seq_search(&scan)) != NULL)
+			list_free(request->tableModifyRequests);
+		hash_destroy(restCatalog->requestsHash);
+	}
+	if (ownsCommitContext && restCatalog->commitContext != NULL)
+		MemoryContextDelete(restCatalog->commitContext);
+	pfree(restCatalog);
+}
+
+/*
+ * Before the first change inside a subtransaction, remember the parent's
+ * state and continue on private copies, so ROLLBACK TO SAVEPOINT can restore
+ * it.  Copying lazily keeps savepoints that never record Iceberg work (most
+ * PL/pgSQL EXCEPTION blocks, internal subtransactions) free of any cost.
+ */
+static void
+PrepareIcebergStateForWrite(void)
+{
+	if (!IsSubTransaction())
+		return;
+
+	SubTransactionId currentSubid = GetCurrentSubTransactionId();
+
+	if (IcebergSubXactStates != NULL &&
+		IcebergSubXactStates->subid == currentSubid)
+		return;
+
+	MemoryContext oldContext = MemoryContextSwitchTo(TopTransactionContext);
+	IcebergSubXactState *state = palloc(sizeof(IcebergSubXactState));
+	HTAB	   *trackedCopy =
+		CopyMetadataHash(TrackedIcebergMetadataOperationsHash,
+						 sizeof(TableMetadataOperationTracker), false);
+	PgLakeXactRestCatalogContext *restCopy = NULL;
+
+	if (PgLakeXactRestCatalog != NULL)
+	{
+		restCopy = palloc(sizeof(PgLakeXactRestCatalogContext));
+		*restCopy = *PgLakeXactRestCatalog;
+		restCopy->requestsHash = CopyMetadataHash(restCopy->requestsHash,
+												  sizeof(RestCatalogRequestPerTable), true);
+	}
+	MemoryContextSwitchTo(oldContext);
+
+	/*
+	 * Publish only once both copies exist: an error above leaves the live
+	 * state untouched and no saved state for the abort callback to act on.
+	 */
+	state->subid = currentSubid;
+	state->trackedOperations = TrackedIcebergMetadataOperationsHash;
+	state->restCatalog = PgLakeXactRestCatalog;
+	state->previous = IcebergSubXactStates;
+	IcebergSubXactStates = state;
+
+	TrackedIcebergMetadataOperationsHash = trackedCopy;
+	if (restCopy != NULL)
+		PgLakeXactRestCatalog = restCopy;
+}
+
+/*
+ * Preserve both the binding and the work that owns it across savepoints.
+ * Clearing only the prefix would let rolled-back tracker entries rebind the
+ * transaction at pre-commit.  Only subtransactions that recorded work have a
+ * saved state (see PrepareIcebergStateForWrite); the version that ends up
+ * unreachable is freed either way.
+ */
+void
+IcebergMetadataSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
+							   SubTransactionId parentSubid, void *arg)
+{
+	if (event != SUBXACT_EVENT_ABORT_SUB && event != SUBXACT_EVENT_COMMIT_SUB)
+		return;
+
+	IcebergSubXactState *state = IcebergSubXactStates;
+
+	/* nothing was recorded in this subtransaction */
+	if (state == NULL || state->subid != mySubid)
+		return;
+
+	if (event == SUBXACT_EVENT_ABORT_SUB)
+	{
+		/* drop the child's copies and go back to the parent's state */
+		if (TrackedIcebergMetadataOperationsHash != NULL)
+			hash_destroy(TrackedIcebergMetadataOperationsHash);
+		FreeRestCatalogContextVersion(PgLakeXactRestCatalog,
+									  state->restCatalog == NULL);
+
+		TrackedIcebergMetadataOperationsHash = state->trackedOperations;
+		PgLakeXactRestCatalog = state->restCatalog;
+	}
+	else if (parentSubid != TopSubTransactionId &&
+			 (state->previous == NULL || state->previous->subid != parentSubid))
+	{
+		/*
+		 * The parent recorded nothing itself, so this snapshot is also the
+		 * parent's pre-savepoint state: hand it over, or rolling back the
+		 * parent later could not undo the work released into it.
+		 */
+		state->subid = parentSubid;
+		return;
+	}
+	else
+	{
+		/* the parent keeps the child's versions; the old ones are dead */
+		if (state->trackedOperations != NULL)
+			hash_destroy(state->trackedOperations);
+		FreeRestCatalogContextVersion(state->restCatalog, false);
+	}
+
+	IcebergSubXactStates = state->previous;
+	pfree(state);
+}
 
 
 /*
@@ -149,6 +338,12 @@ TrackIcebergMetadataChangesInTx(Oid relationId, List *metadataOperationTypes)
 {
 	if (ShouldSkipMetadataChangeToIceberg(metadataOperationTypes))
 		return;
+
+	/*
+	 * Include DDL paths that otherwise defer their REST request to
+	 * pre-commit.
+	 */
+	BindRelationToXactRestCatalog(relationId);
 
 	/*
 	 * We might also defer acquiring locks to precommit hook but let's keep
@@ -177,6 +372,17 @@ HTAB *
 GetTrackedIcebergMetadataOperations(void)
 {
 	return TrackedIcebergMetadataOperationsHash;
+}
+
+void
+RecordRestCatalogStagedTable(Oid relationId, const char *uuid)
+{
+	TableMetadataOperationTracker *tracker =
+		hash_search(TrackedIcebergMetadataOperationsHash, &relationId, HASH_FIND, NULL);
+
+	if (tracker == NULL || !tracker->relationCreated)
+		elog(ERROR, "no tracked CREATE TABLE for relation %u", relationId);
+	tracker->stagedTableUuid = MemoryContextStrdup(TopTransactionContext, uuid);
 }
 
 
@@ -229,6 +435,8 @@ void
 ResetRestCatalogRequests(void)
 {
 	PgLakeXactRestCatalog = NULL;
+	if (!IsSubTransaction())
+		IcebergSubXactStates = NULL;
 }
 
 
@@ -302,13 +510,17 @@ PostAllRestCatalogRequests(void)
 			if (createTableRequest != NULL)
 			{
 				HttpResult	httpResult =
-					SendRequestToRestCatalog(PgLakeXactRestCatalog->catalogOpts, HTTP_POST,
+					SendRequestToRestCatalog(PgLakeXactRestCatalog->catalogOpts,
+											 REST_CATALOG_OP_PUBLISH_CREATE_TABLE, HTTP_POST,
 											 requestPerTable->tableRestUrl, createTableRequest->body,
 											 PostHeadersWithAuth(PgLakeXactRestCatalog->catalogOpts));
 
 				if (httpResult.status != 200)
 				{
-					ReportHTTPError(httpResult, WARNING);
+					ReportHTTPError(httpResult, WARNING, REST_CATALOG_OP_PUBLISH_CREATE_TABLE,
+									requestPerTable->catalogName,
+									requestPerTable->catalogNamespace,
+									requestPerTable->catalogTableName);
 
 					/*
 					 * Ouch, something failed. Should we stop sending the
@@ -319,13 +531,17 @@ PostAllRestCatalogRequests(void)
 			else if (dropTableRequest != NULL)
 			{
 				HttpResult	httpResult =
-					SendRequestToRestCatalog(PgLakeXactRestCatalog->catalogOpts, HTTP_DELETE,
+					SendRequestToRestCatalog(PgLakeXactRestCatalog->catalogOpts,
+											 REST_CATALOG_OP_PUBLISH_DROP_TABLE, HTTP_DELETE,
 											 requestPerTable->tableRestUrl, NULL,
 											 DeleteHeadersWithAuth(PgLakeXactRestCatalog->catalogOpts));
 
 				if (httpResult.status != 204)
 				{
-					ReportHTTPError(httpResult, WARNING);
+					ReportHTTPError(httpResult, WARNING, REST_CATALOG_OP_PUBLISH_DROP_TABLE,
+									requestPerTable->catalogName,
+									requestPerTable->catalogNamespace,
+									requestPerTable->catalogTableName);
 
 					/*
 					 * Ouch, something failed. Should we stop sending the
@@ -370,9 +586,10 @@ PostAllRestCatalogRequests(void)
 
 		/*
 		 * EnsureXactBoundToRestCatalog() already guarantees every entry
-		 * belongs to the same REST catalog server.  Capture the catalog name
-		 * from the first valid entry and Assert the invariant holds for all
-		 * subsequent ones.
+		 * belongs to the same REST catalog server and catalog prefix, since
+		 * the whole batch goes to a single transactions/commit URL.  Capture
+		 * the catalog name from the first valid entry; the Assert documents
+		 * the invariant that the statement-time check enforces.
 		 */
 		if (catalogName == NULL)
 			catalogName = requestPerTable->catalogName;
@@ -448,14 +665,18 @@ PostAllRestCatalogRequests(void)
 		appendStringInfoChar(batchRequestBody, '}');	/* close json body */
 
 		char	   *url = psprintf(REST_CATALOG_TRANSACTION_COMMIT,
-								   PgLakeXactRestCatalog->catalogOpts->baseUri, catalogName);
-		HttpResult	httpResult = SendRequestToRestCatalog(PgLakeXactRestCatalog->catalogOpts, HTTP_POST,
+								   PgLakeXactRestCatalog->catalogOpts->baseUri,
+								   URLEncodePrefix(catalogName));
+		HttpResult	httpResult = SendRequestToRestCatalog(PgLakeXactRestCatalog->catalogOpts,
+														  REST_CATALOG_OP_PUBLISH_COMMIT, HTTP_POST,
 														  url, batchRequestBody->data,
 														  PostHeadersWithAuth(PgLakeXactRestCatalog->catalogOpts));
 
-		if (httpResult.status != 204)
+		/* Polaris and Nessie answer 204, Lakekeeper 200 */
+		if (httpResult.status != 200 && httpResult.status != 204)
 		{
-			ReportHTTPError(httpResult, WARNING);
+			ReportHTTPError(httpResult, WARNING, REST_CATALOG_OP_PUBLISH_COMMIT,
+							catalogName, NULL, NULL);
 		}
 	}
 
@@ -495,6 +716,7 @@ IdentifierJson(const char *namespaceFlat, const char *tableName)
 static void
 RecordIcebergMetadataOperation(Oid relationId, TableMetadataOperationType operationType)
 {
+	PrepareIcebergStateForWrite();
 	InitTableMetadataTrackerHashIfNeeded();
 
 	bool		isFound = false;
@@ -509,13 +731,8 @@ RecordIcebergMetadataOperation(Oid relationId, TableMetadataOperationType operat
 	}
 
 	/*
-	 * flags are not reset in case a subtransaction rollbacks. But this is not
-	 * a problem because we calculate the difference between our catalogs and
-	 * the last pushed metadata and then apply the difference to the new
-	 * metadata. Only exception is TABLE_DDL operations, for which we always
-	 * create a snapshot even if the subtransaction rollbacks. In future, we
-	 * might want to apply the diff algorithm to see if the schema changes as
-	 * well.
+	 * Savepoint rollback restores these flags along with pending REST
+	 * requests, so rolled-back work cannot rebind a REST catalog at commit.
 	 */
 	switch (operationType)
 	{
@@ -529,8 +746,12 @@ RecordIcebergMetadataOperation(Oid relationId, TableMetadataOperationType operat
 			opTracker->relationPartitionByChanged = true;
 			break;
 		case DATA_FILE_ADD:
+			opTracker->relationDataFileChanged = true;
+			opTracker->dataFileChangeCount++;
+			break;
 		case DATA_FILE_REMOVE:
 			opTracker->relationDataFileChanged = true;
+			opTracker->relationDataFileRemoveSeen = true;
 			opTracker->dataFileChangeCount++;
 			break;
 		case DATA_FILE_REMOVE_ALL:
@@ -654,6 +875,8 @@ EnsureXactBoundToRestCatalog(Oid relationId)
 
 		PgLakeXactRestCatalog->catalogOpts =
 			CopyRestCatalogOptions(TopTransactionContext, resolvedOpts);
+		PgLakeXactRestCatalog->catalogName =
+			MemoryContextStrdup(TopTransactionContext, GetRestCatalogName(relationId));
 		return;
 	}
 
@@ -673,6 +896,38 @@ EnsureXactBoundToRestCatalog(Oid relationId)
 						   PgLakeXactRestCatalog->catalogOpts->catalog,
 						   catalog)));
 	}
+
+	/*
+	 * The transaction may have been bound without a relation (a same-txn DROP
+	 * USER MAPPING captures credentials first); take the prefix from the
+	 * first relation that arrives.
+	 */
+	char	   *relationCatalogName = GetRestCatalogName(relationId);
+
+	if (PgLakeXactRestCatalog->catalogName == NULL)
+	{
+		PgLakeXactRestCatalog->catalogName =
+			MemoryContextStrdup(TopTransactionContext, relationCatalogName);
+		return;
+	}
+
+	/*
+	 * Tables on one server can still carry different prefixes: the prefix is
+	 * fixed per table at CREATE TABLE, from the table's own catalog_name, the
+	 * server's catalog_name or /v1/config, and the server-side sources can
+	 * change between two CREATEs.  All changes in a transaction go to one
+	 * transactions/commit URL, so refuse the mix here, before anything is
+	 * sent.
+	 */
+	if (strcmp(PgLakeXactRestCatalog->catalogName, relationCatalogName) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot modify tables from different REST catalog "
+						"prefixes in the same transaction"),
+				 errdetail("This transaction already targets catalog prefix \"%s\", "
+						   "but table \"%s\" uses \"%s\".",
+						   PgLakeXactRestCatalog->catalogName,
+						   get_rel_name(relationId), relationCatalogName)));
 }
 
 
@@ -695,6 +950,7 @@ EnsureXactBoundToRestCatalog(Oid relationId)
 static void
 CaptureRestCatalogCredsForUserMappingDrop(Oid umOid)
 {
+	PrepareIcebergStateForWrite();
 	InitRestCatalogRequestsHashIfNeeded();
 
 	if (PgLakeXactRestCatalog->catalogOpts != NULL)
@@ -753,6 +1009,7 @@ BindRelationToXactRestCatalog(Oid relationId)
 		GetIcebergCatalogType(relationId) != REST_CATALOG_READ_WRITE)
 		return;
 
+	PrepareIcebergStateForWrite();
 	InitRestCatalogRequestsHashIfNeeded();
 	EnsureXactBoundToRestCatalog(relationId);
 }
@@ -765,6 +1022,7 @@ void
 RecordRestCatalogRequestInTx(Oid relationId, RestCatalogOperationType operationType,
 							 const char *body)
 {
+	PrepareIcebergStateForWrite();
 	InitRestCatalogRequestsHashIfNeeded();
 
 	bool		isFound = false;
@@ -787,7 +1045,7 @@ RecordRestCatalogRequestInTx(Oid relationId, RestCatalogOperationType operationT
 			MemoryContextStrdup(TopTransactionContext, GetRestCatalogTableName(relationId));
 
 		requestPerTable->urlEncodedCatalogName =
-			MemoryContextStrdup(TopTransactionContext, URLEncodePath(GetRestCatalogName(relationId)));
+			MemoryContextStrdup(TopTransactionContext, URLEncodePrefix(GetRestCatalogName(relationId)));
 		requestPerTable->urlEncodedCatalogNamespace =
 			MemoryContextStrdup(TopTransactionContext, URLEncodePath(GetRestCatalogNamespace(relationId)));
 		requestPerTable->urlEncodedCatalogTableName =
@@ -886,6 +1144,14 @@ GetEffectiveMaxSnapshotAgeInSecs(Oid relationId)
 static void
 ApplyTrackedIcebergMetadataChanges(bool isVerbose)
 {
+	/*
+	 * The loop below updates tracker flags and records REST requests while
+	 * scanning the hash. Inside a subtransaction (VACUUM runs this in one),
+	 * take the savepoint copy first, so the scan and those writes stay on one
+	 * version instead of the first request swapping it mid-scan.
+	 */
+	PrepareIcebergStateForWrite();
+
 	HTAB	   *trackedRelations = GetTrackedIcebergMetadataOperations();
 
 	if (trackedRelations == NULL)
@@ -969,7 +1235,8 @@ ApplyTrackedIcebergMetadataChanges(bool isVerbose)
 				char	   *body =
 					FinishStageRestCatalogIcebergTableCreateRestRequest(relationId,
 																		createOp->newSchema,
-																		createOp->partitionSpecs);
+																		createOp->partitionSpecs,
+																		opTracker->stagedTableUuid);
 
 				RecordRestCatalogRequestInTx(relationId, REST_CATALOG_CREATE_TABLE, body);
 			}
@@ -1142,14 +1409,12 @@ EnsureFreshStatsForCommitTimeDiff(void)
  * CreateDataFilesHashForMetadata creates and populates a hash table of data file
  * paths from the given Iceberg table metadata.
  *
- * Only the paths end up in the hash, so the decoded manifest entries behind
- * them are scratch. They are not cheap scratch: an entry carries a DataFile
- * with a per-column stat and bound array each, so a snapshot with tens of
- * thousands of entries decodes to hundreds of megabytes. Read one manifest at
- * a time into a context we reset after each, the way
- * IcebergSnapshotAddAllReferencedFiles does, so peak is one manifest rather
- * than the whole snapshot. AppendFileToHash copies the path into the context
- * that is current when we call it, which is our own, so it survives the reset.
+ * Only the paths end up in the hash, so the manifest entries behind them are
+ * scratch. Read one manifest at a time into a context we reset after each,
+ * the way IcebergSnapshotAddAllReferencedFiles does, so peak is one manifest
+ * rather than the whole snapshot. AppendFileToHash copies the path into the
+ * context that is current when we call it, which is our own, so it survives
+ * the reset.
  */
 static HTAB *
 CreateDataFilesHashForMetadata(IcebergTableMetadata * metadata)
@@ -1411,6 +1676,17 @@ GetDataFileMetadataOperations(const TableMetadataOperationTracker * opTracker,
 							  List *allTransforms)
 {
 	/*
+	 * A transaction that removed no data file does not need the diff below.
+	 * The files it added are the ones the catalog records for this
+	 * transaction, and there is nothing to remove, so the last pushed
+	 * metadata has no answer left to give.
+	 */
+	if (EnableAppendOnlyCommitFastPath &&
+		!opTracker->relationDataFileRemoveSeen &&
+		!opTracker->relationDataFilesRemoveAllSeen)
+		return GetAddedOnlyDataFileMetadataOperations(opTracker, allTransforms);
+
+	/*
 	 * The catalog read below is proportional to the number of files in the
 	 * table, while the operations we return are proportional to the number of
 	 * files this transaction changed. Read into a scratch context so the
@@ -1441,11 +1717,10 @@ GetDataFileMetadataOperations(const TableMetadataOperationTracker * opTracker,
 	bool		dataOnly = false;
 	bool		newFilesOnly = false;
 	bool		forUpdate = false;
-	char	   *orderBy = NULL;
 	Snapshot	snapshot = GetTransactionSnapshot();
 
 	HTAB	   *currentFilesMap = GetTableDataFilesByPathHashFromCatalog(opTracker->relationId, dataOnly, newFilesOnly,
-																		 forUpdate, orderBy, snapshot, allTransforms,
+																		 forUpdate, snapshot, allTransforms,
 																		 true /* skipColumnStats */ );
 
 	/*
@@ -1480,6 +1755,9 @@ GetDataFileMetadataOperations(const TableMetadataOperationTracker * opTracker,
 	/* find added and removed files since the last pushed metadata */
 	List	   *addedFiles = NIL;
 	List	   *removedFilePaths = NIL;
+
+	/* tests attach here to check which commits need the diff */
+	INJECTION_POINT_COMPAT("commit-data-file-diff");
 
 	FindChangedFilesSinceMetadata(opTracker, currentFilesMap, &addedFiles, &removedFilePaths);
 
@@ -1546,6 +1824,163 @@ GetDataFileMetadataOperations(const TableMetadataOperationTracker * opTracker,
 
 	return metadataOperations;
 }
+
+
+/*
+ * GetAddedOnlyDataFileMetadataOperations returns the metadata operations for a
+ * transaction that added data files to the relation and removed none.
+ *
+ * The general path reconstructs what changed by reading every file of the table
+ * from the catalog and every manifest entry of the last pushed metadata, then
+ * diffing the two. Both sides of that diff grow with the number of files in the
+ * table, which is what makes a commit on a table with many files expensive even
+ * when the commit only appended one file.
+ *
+ * Nothing of that is needed to describe an append. The catalog tracks the file
+ * ids this transaction added, so reading only those files gives the added set
+ * directly, and the removed set is empty by construction. What is left is
+ * proportional to the files the transaction wrote.
+ */
+static List *
+GetAddedOnlyDataFileMetadataOperations(const TableMetadataOperationTracker * opTracker,
+									   List *allTransforms)
+{
+	MemoryContext resultContext = CurrentMemoryContext;
+	MemoryContext catalogContext =
+		AllocSetContextCreate(CurrentMemoryContext,
+							  "pg_lake pre-commit added data files",
+							  ALLOCSET_DEFAULT_SIZES);
+
+	MemoryContextSwitchTo(catalogContext);
+
+	/*
+	 * Read per-column stats along with the files. The general path defers
+	 * them to a targeted second call because it reads every file of the table
+	 * and only needs stats for the added ones. Here every file we read is an
+	 * added file, so the first read is already the targeted one.
+	 */
+	bool		dataOnly = false;
+	bool		newFilesOnly = true;
+	bool		forUpdate = false;
+	Snapshot	snapshot = GetTransactionSnapshot();
+
+	HTAB	   *addedFilesMap =
+		GetTableDataFilesByPathHashFromCatalog(opTracker->relationId, dataOnly, newFilesOnly,
+											   forUpdate, snapshot, allTransforms,
+											   false /* skipColumnStats */ );
+
+	List	   *addedFiles = NIL;
+	HASH_SEQ_STATUS addedFilesStatus;
+
+	hash_seq_init(&addedFilesStatus, addedFilesMap);
+
+	TableDataFileHashEntry *addedFileEntry = NULL;
+
+	while ((addedFileEntry = hash_seq_search(&addedFilesStatus)) != NULL)
+		addedFiles = lappend(addedFiles, &addedFileEntry->dataFile);
+
+	DeleteInProgressAddedFiles(opTracker->relationId, addedFiles);
+
+	MemoryContextSwitchTo(resultContext);
+
+	List	   *metadataOperations = NIL;
+	ListCell   *addedFileCell = NULL;
+
+	foreach(addedFileCell, addedFiles)
+	{
+		TableDataFile *addedFile = lfirst(addedFileCell);
+
+		metadataOperations = lappend(metadataOperations,
+									 CopyAddDataFileOperation(addedFile));
+	}
+
+#ifdef USE_ASSERT_CHECKING
+	if (EnableHeavyAsserts)
+		AssertAddedOnlyOperationsMatchDiff(opTracker, allTransforms, metadataOperations);
+#endif
+
+	MemoryContextDelete(catalogContext);
+
+	return metadataOperations;
+}
+
+
+#ifdef USE_ASSERT_CHECKING
+
+/*
+ * AssertAddedOnlyOperationsMatchDiff errors out when the operations that
+ * GetAddedOnlyDataFileMetadataOperations built differ from what the general
+ * diff against the last pushed metadata would have produced.
+ *
+ * The add-only path trusts two things the diff establishes by reading: that the
+ * relation lost no file in this transaction, and that every catalog file the
+ * metadata does not have yet is one this transaction added. A transaction that
+ * breaks either one would silently leave a data file out of the Iceberg
+ * metadata, so the check runs the diff and compares, under assertions with
+ * pg_lake_engine.enable_heavy_asserts on.
+ */
+static void
+AssertAddedOnlyOperationsMatchDiff(const TableMetadataOperationTracker * opTracker,
+								   List *allTransforms, List *metadataOperations)
+{
+	MemoryContext callerContext = CurrentMemoryContext;
+	MemoryContext diffContext =
+		AllocSetContextCreate(CurrentMemoryContext,
+							  "pg_lake add-only commit check",
+							  ALLOCSET_DEFAULT_SIZES);
+
+	MemoryContextSwitchTo(diffContext);
+
+	bool		dataOnly = false;
+	bool		newFilesOnly = false;
+	bool		forUpdate = false;
+	Snapshot	snapshot = GetTransactionSnapshot();
+
+	HTAB	   *currentFilesMap =
+		GetTableDataFilesByPathHashFromCatalog(opTracker->relationId, dataOnly, newFilesOnly,
+											   forUpdate, snapshot, allTransforms,
+											   true /* skipColumnStats */ );
+
+	List	   *addedFiles = NIL;
+	List	   *removedFilePaths = NIL;
+
+	FindChangedFilesSinceMetadata(opTracker, currentFilesMap, &addedFiles, &removedFilePaths);
+
+	if (removedFilePaths != NIL)
+		elog(ERROR, "pg_lake: relation %u lost %d data files in a transaction that recorded no removal",
+			 opTracker->relationId, list_length(removedFilePaths));
+
+	if (list_length(addedFiles) != list_length(metadataOperations))
+		elog(ERROR, "pg_lake: relation %u added %d data files but the diff found %d",
+			 opTracker->relationId, list_length(metadataOperations), list_length(addedFiles));
+
+	HTAB	   *operationPaths = CreateFilesHash();
+	ListCell   *operationCell = NULL;
+
+	foreach(operationCell, metadataOperations)
+	{
+		TableMetadataOperation *operation = lfirst(operationCell);
+
+		Assert(operation->type == DATA_FILE_ADD);
+		AppendFileToHash(operation->path, operationPaths);
+	}
+
+	ListCell   *addedFileCell = NULL;
+
+	foreach(addedFileCell, addedFiles)
+	{
+		TableDataFile *addedFile = lfirst(addedFileCell);
+
+		if (!PathHashSearch(operationPaths, addedFile->path, HASH_FIND, NULL))
+			elog(ERROR, "pg_lake: data file \"%s\" of relation %u is missing from the commit",
+				 addedFile->path, opTracker->relationId);
+	}
+
+	MemoryContextSwitchTo(callerContext);
+	MemoryContextDelete(diffContext);
+}
+
+#endif
 
 
 /*

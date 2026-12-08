@@ -1,7 +1,14 @@
 from utils_pytest import *
 from helpers.polaris import *
+import psycopg2
 import pytest
 import json
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import requests
 
 
 # pg_conn is to start Polaris server
@@ -508,6 +515,156 @@ def test_writable_rest_vacuum(
     ensure_table_dropped("test_writable_rest_vacuum", "writable_rest", superuser_conn)
 
     run_command("RESET pg_lake_iceberg.default_catalog", pg_conn)
+
+
+def test_failed_publish_is_logged(
+    pg_conn,
+    superuser_conn,
+    s3,
+    polaris_session,
+    set_polaris_gucs,
+    with_default_location,
+    installcheck,
+    create_http_helper_functions,
+):
+    """
+    Changes Postgres committed that the catalog rejects after commit are
+    logged, a 404 included: there it means the catalog lost the table.  A
+    404 when publishing a drop is not logged, since the table is gone either
+    way.
+
+    Postgres checks the table against the catalog before it commits, so a
+    proxy in front of Polaris rejects the publish requests that follow.
+    """
+    if installcheck:
+        return
+
+    run_command("CREATE SCHEMA test_failed_publish", pg_conn)
+    for table in ("written", "dropped"):
+        run_command(
+            f"CREATE TABLE test_failed_publish.{table} USING iceberg "
+            "WITH (catalog='rest', autovacuum_enabled=False) AS SELECT 1 AS a",
+            pg_conn,
+        )
+    pg_conn.commit()
+
+    polaris = f"{server_params.POLARIS_HOSTNAME}:{server_params.POLARIS_PORT}"
+    proxy, thread = _start_publish_rejecting_proxy(f"http://{polaris}")
+    proxy_host = f"127.0.0.1:{proxy.server_address[1]}/api/catalog"
+
+    try:
+        _set_rest_catalog_host(proxy_host, [pg_conn, superuser_conn])
+
+        offset = server_log_offset()
+        run_command("INSERT INTO test_failed_publish.written VALUES (2)", pg_conn)
+        pg_conn.commit()
+
+        assert catalog_log_lines(offset) == [
+            "could not publish committed changes to the built-in REST catalog: "
+            "HTTP 404 (NoSuchTableException)"
+        ]
+
+        offset = server_log_offset()
+        run_command("DROP TABLE test_failed_publish.dropped", pg_conn)
+        pg_conn.commit()
+
+        assert catalog_log_lines(offset) == []
+    finally:
+        pg_conn.rollback()
+        _set_rest_catalog_host(f"{polaris}/api/catalog", [pg_conn, superuser_conn])
+        proxy.shutdown()
+        thread.join(timeout=5)
+
+        # the proxy kept both changes from reaching Polaris
+        for table in ("written", "dropped"):
+            polaris_session.delete(
+                f"http://{polaris}/api/catalog/v1/{server_params.PG_DATABASE}"
+                f"/namespaces/test_failed_publish/tables/{table}"
+            )
+        run_command("DROP SCHEMA test_failed_publish CASCADE", pg_conn)
+        pg_conn.commit()
+
+
+def _start_publish_rejecting_proxy(target):
+    """
+    Forward requests to target, except that committed changes and table drops
+    are answered with a 404, as if the catalog had lost the table.
+    """
+
+    class _Proxy(BaseHTTPRequestHandler):
+        def _handle(self):
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length) if length else None
+
+            if self.command == "DELETE" or (
+                self.command == "POST" and self.path.endswith("/transactions/commit")
+            ):
+                payload = json.dumps(
+                    {
+                        "error": {
+                            "message": "Table does not exist",
+                            "type": "NoSuchTableException",
+                            "code": 404,
+                        }
+                    }
+                ).encode()
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            headers = {
+                key: value
+                for key, value in self.headers.items()
+                if key.lower() not in ("host", "content-length")
+            }
+            response = requests.request(
+                self.command, target + self.path, headers=headers, data=body, timeout=30
+            )
+
+            self.send_response(response.status_code)
+            for key, value in response.headers.items():
+                if key.lower() not in (
+                    "connection",
+                    "content-encoding",
+                    "content-length",
+                    "transfer-encoding",
+                ):
+                    self.send_header(key, value)
+            self.send_header("Content-Length", str(len(response.content)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(response.content)
+
+        do_GET = _handle
+        do_POST = _handle
+        do_PUT = _handle
+        do_DELETE = _handle
+        do_HEAD = _handle
+
+        def log_message(self, fmt, *args):
+            pass
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", port), _Proxy)
+    thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    thread.start()
+    return proxy, thread
+
+
+def _set_rest_catalog_host(host, conns):
+    run_command_outside_tx(
+        [
+            f"ALTER SYSTEM SET pg_lake_iceberg.rest_catalog_host TO '{host}'",
+            "SELECT pg_reload_conf()",
+        ]
+    )
+    wait_for_reloaded_settings(conns, {"pg_lake_iceberg.rest_catalog_host": host})
 
 
 def test_writable_drop_table(
@@ -4028,6 +4185,131 @@ def test_rest_autovacuum(
     pg_conn.commit()
 
 
+def test_rest_compact_metadata_holds_off_drop(
+    pg_conn,
+    superuser_conn,
+    installcheck,
+    s3,
+    extension,
+    with_default_location,
+    polaris_session,
+    set_polaris_gucs,
+    create_http_helper_functions,
+    create_injection_extension,
+):
+    """
+    VACUUM queues the metadata.json it replaces when it expires snapshots, but
+    a REST catalog table only gets the new one at commit, after the row lock
+    on our catalog stopped counting as held. A DROP TABLE that came in then
+    read the replaced location from the catalog and queued it a second time,
+    failing on deletion_queue_pkey. VACUUM now holds a lock on the table that
+    the DROP has to wait for, and that lock lasts until after the commit.
+    """
+    if installcheck:
+        return
+
+    if get_pg_version_num(pg_conn) < 170000:
+        pytest.skip("injection points 'wait' requires PostgreSQL 17+")
+
+    run_command(
+        """
+        CREATE SCHEMA rest_compact_metadata_drop;
+        CREATE TABLE rest_compact_metadata_drop.t (a int) USING iceberg
+        WITH (catalog = 'rest', autovacuum_enabled = 'False');
+        INSERT INTO rest_compact_metadata_drop.t VALUES (1);
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    # local to this session, so the autovacuum worker never waits on it
+    vacuum_conn = open_pg_conn()
+    vacuum_conn.autocommit = True
+    run_command(
+        """
+        SET pg_lake_table.vacuum_compact_min_input_files TO 5;
+        SELECT injection_points_set_local();
+        SELECT injection_points_attach('after-apply-iceberg-changes', 'wait');
+        """,
+        vacuum_conn,
+    )
+    vacuum_pid = vacuum_conn.get_backend_pid()
+    drop_pid = pg_conn.get_backend_pid()
+
+    def wait_event_of(pid):
+        result = run_query(
+            f"SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid = {pid}",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+        return tuple(result[0])
+
+    def poll(condition, message):
+        deadline = time.monotonic() + 60
+        while not condition():
+            assert time.monotonic() < deadline, message
+            time.sleep(0.1)
+
+    vacuum_errors = []
+    drop_errors = []
+
+    def vacuum():
+        try:
+            run_command("VACUUM rest_compact_metadata_drop.t", vacuum_conn)
+        except psycopg2.Error as error:
+            vacuum_errors.append(error)
+
+    def drop():
+        try:
+            run_command("DROP TABLE rest_compact_metadata_drop.t", pg_conn)
+            pg_conn.commit()
+        except psycopg2.Error as error:
+            drop_errors.append(error)
+            pg_conn.rollback()
+
+    vacuum_thread = threading.Thread(target=vacuum)
+    drop_thread = None
+    vacuum_thread.start()
+
+    try:
+        # one data file is not enough to compact, so the first metadata change
+        # VACUUM applies is expiring snapshots
+        poll(
+            lambda: wait_event_of(vacuum_pid)[1] == "after-apply-iceberg-changes",
+            "VACUUM never reached the wait",
+        )
+
+        drop_thread = threading.Thread(target=drop)
+        drop_thread.start()
+
+        poll(
+            lambda: wait_event_of(drop_pid)[0] == "Lock",
+            "DROP TABLE did not wait for VACUUM",
+        )
+
+        # waiting on the catalog row instead shows up as a tuple or
+        # transactionid wait, which ends before VACUUM publishes its metadata
+        assert wait_event_of(drop_pid) == ("Lock", "relation")
+    finally:
+        run_command(
+            "SELECT injection_points_wakeup('after-apply-iceberg-changes')",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+        vacuum_thread.join(timeout=60)
+        if drop_thread is not None:
+            drop_thread.join(timeout=60)
+
+    assert vacuum_errors == []
+    assert drop_errors == []
+
+    vacuum_conn.close()
+    ensure_table_dropped("rest_compact_metadata_drop", "t", superuser_conn)
+
+    run_command("DROP SCHEMA rest_compact_metadata_drop CASCADE", pg_conn)
+    pg_conn.commit()
+
+
 def test_ddl_partition_same_tx(
     pg_conn,
     superuser_conn,
@@ -4704,6 +4986,61 @@ def ensure_table_dropped(encoded_namespace, encoded_table_name, pg_conn):
     except Exception as e:
         assert "404" in str(e)
         pg_conn.rollback()
+
+
+def test_writable_rest_manifest_metadata(
+    pg_conn,
+    s3,
+    polaris_session,
+    set_polaris_gucs,
+    with_default_location,
+    installcheck,
+    create_http_helper_functions,
+):
+    """Manifests carry the key-value metadata the Iceberg spec requires, with
+    the schema and spec ids the catalog assigned, also when the table is
+    created, or its schema or spec changed, in the transaction that writes."""
+    if installcheck:
+        return
+
+    namespace = "test_writable_rest_manifest_metadata"
+    table = f"{namespace}.tbl"
+
+    run_command(f"CREATE SCHEMA {namespace}", pg_conn)
+    run_command(
+        f"CREATE TABLE {table} (id int, value text) USING iceberg "
+        f"WITH (catalog='rest', partition_by='bucket(4, id)')",
+        pg_conn,
+    )
+    run_command(
+        f"INSERT INTO {table} SELECT i, 'v' || i FROM generate_series(1, 100) i",
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    run_command(f"ALTER TABLE {table} ADD COLUMN extra int", pg_conn)
+    run_command(f"INSERT INTO {table} VALUES (101, 'v101', 1)", pg_conn)
+    pg_conn.commit()
+
+    run_command(f"ALTER TABLE {table} OPTIONS (SET partition_by 'id')", pg_conn)
+    run_command(f"INSERT INTO {table} VALUES (102, 'v102', 2)", pg_conn)
+    pg_conn.commit()
+
+    # a small delete becomes a position delete file
+    run_command("SET pg_lake_table.copy_on_write_threshold TO 100", pg_conn)
+    run_command(f"DELETE FROM {table} WHERE id = 5", pg_conn)
+    run_command("RESET pg_lake_table.copy_on_write_threshold", pg_conn)
+    pg_conn.commit()
+
+    metadata = get_rest_table_metadata(namespace, "tbl", pg_conn)["metadata"]
+    manifests = assert_manifests_have_table_metadata(s3, metadata)
+
+    assert len(metadata["schemas"]) == 2
+    assert len({manifest["partition_spec_id"] for manifest in manifests}) == 2
+    assert {manifest["content"] for manifest in manifests} == {0, 1}
+
+    run_command(f"DROP SCHEMA {namespace} CASCADE", pg_conn)
+    pg_conn.commit()
 
 
 def get_rest_table_metadata(encoded_namespace, encoded_table_name, pg_conn):

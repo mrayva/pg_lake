@@ -42,6 +42,7 @@ typedef struct
 	char	   *headers;		/* raw response headers  */
 	size_t		headersLength;	/* length of response headers */
 	const char *errorMsg;		/* error message */
+	int			curlCode;		/* CURLcode when status is 0 */
 }			HttpResult;
 
 extern bool HttpClientTraceTraffic;
@@ -58,6 +59,7 @@ extern bool HttpClientTraceTraffic;
  * than every request carrying them.
  */
 extern char *HttpClientTlsCaFile;
+extern char *HttpClientTlsCaPath;
 extern char *HttpClientTlsCertFile;
 extern char *HttpClientTlsKeyFile;
 
@@ -96,8 +98,11 @@ typedef enum HttpClientTlsMaterial
 
 extern PGDLLEXPORT HttpClientTlsMaterial GetHttpClientTlsMaterial(void);
 extern bool CheckHttpClientTlsFile(char **newval, void **extra, GucSource source);
+extern bool CheckHttpClientTlsDirectory(char **newval, void **extra, GucSource source);
 
 #define HTTP_STATUS_UNAUTHORIZED		401
+#define HTTP_STATUS_FORBIDDEN			403
+#define HTTP_STATUS_NOT_FOUND			404
 #define HTTP_STATUS_TOKEN_EXPIRED		419
 #define HTTP_STATUS_TOO_MANY_REQUESTS	429
 #define HTTP_STATUS_SERVICE_UNAVAILABLE	503
@@ -117,3 +122,4 @@ extern PGDLLEXPORT HttpResult SendHttpRequestWithRetry(HttpMethod method, const 
 													   List *headers, HttpRetryFn retryFn, int maxRetry);
 extern PGDLLEXPORT int LinearBackoffSleepMs(int baseMs, int retryNo);
 extern PGDLLEXPORT char *RedactSensitiveText(const char *input);
+extern PGDLLEXPORT bool IsSensitiveKey(const char *key);

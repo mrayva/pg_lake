@@ -66,6 +66,15 @@ typedef struct DataFileColumnStats
 
 	/* upper bound of the column in text representation of the field's type */
 	char	   *upperBoundText;
+
+	/*
+	 * whether nullCount is known; files written before we collected null
+	 * counts, and files from writers that do not record them, do not have it
+	 */
+	bool		hasNullCount;
+
+	/* number of NULL values of the column in the file, if hasNullCount */
+	int64		nullCount;
 }			DataFileColumnStats;
 
  /*
@@ -114,10 +123,9 @@ extern PGDLLEXPORT StatsCollector * ExecuteCopyToCommandOnPGDuckConnection(char 
 																		   List *leafFields,
 																		   DataFileSchema * schema,
 																		   char *destinationPath,
-																		   CopyDataFormat destinationFormat);
+																		   CopyDataFormat destinationFormat,
+																		   bool useSessionTimeZone);
 extern PGDLLEXPORT bool ShouldSkipStatistics(LeafField * leafField);
 extern PGDLLEXPORT DataFileStats * CreateDataFileStatsForDataFile(char *dataFilePath,
-																  int64 rowCount, int64 deletedRowCount,
-																  List *leafFields);
+																  int64 rowCount, int64 deletedRowCount);
 extern PGDLLEXPORT void ApplyColumnStatsModeForAllFileStats(Oid relationId, List *dataFileStats);
-extern PGDLLEXPORT List *GetRemoteParquetColumnStats(char *path, List *leafFields);

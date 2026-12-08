@@ -421,8 +421,13 @@ def cleanup_test_servers():
     _pgduck_servers[:] = _pgduck_servers[:before]
 
 
-def is_server_listening(socket_path, timeout=5, interval=0.01):
-    """Check if the server is listening on the specified UNIX socket, looping for a maximum of 'timeout' seconds."""
+def is_server_listening(socket_path, timeout=60, interval=0.01):
+    """Check if the server is listening on the specified UNIX socket, looping for a maximum of 'timeout' seconds.
+
+    pgduck_server creates its socket only after DuckDB has started up, which on
+    a loaded CI runner has taken over 5 seconds.  Every caller expects the
+    server to come up, so a generous timeout costs nothing unless it does not.
+    """
     end_time = time.time() + timeout
     socket_path_str = str(socket_path)
 
@@ -477,6 +482,27 @@ def run_cli_command(command):
 # ---------------------------------------------------------------------------
 # PostgreSQL server helpers
 # ---------------------------------------------------------------------------
+
+
+CATALOG_LOG_PREFIX = "pg_lake_catalog: "
+
+
+def server_log_offset():
+    """The size of the test server's log, to read what is logged after it."""
+    return os.path.getsize(f"{server_params.PG_DIR}/logfile")
+
+
+def catalog_log_lines(offset):
+    """The pg_lake_catalog sentences logged since offset, without the prefix."""
+    with open(f"{server_params.PG_DIR}/logfile") as f:
+        f.seek(offset)
+        delta = f.read()
+
+    return [
+        line.split(CATALOG_LOG_PREFIX, 1)[1]
+        for line in delta.splitlines()
+        if CATALOG_LOG_PREFIX in line
+    ]
 
 
 def start_postgres(db_path, db_user, db_port):
@@ -563,9 +589,11 @@ def start_postgres(db_path, db_user, db_port):
 
 def initdb(initdb_bindir, db_path, db_user):
     locale_setting = None
+    locale_args = []
     if platform.system() == "Darwin":
-        # macOS
+        # macOS; collate by bytes, as C.UTF-8 does on Linux
         locale_setting = "en_US.UTF-8"
+        locale_args = ["--lc-collate", "C"]
     elif platform.system() == "Linux":
         # Linux
         locale_setting = "C.UTF-8"
@@ -584,6 +612,7 @@ def initdb(initdb_bindir, db_path, db_user):
             db_user,
             "--locale",
             locale_setting,
+            *locale_args,
             "--data-checksums",
             "--set",
             "shared_preload_libraries=pgaudit,pg_cron,pg_extension_base,auto_explain,pg_stat_statements",
@@ -708,6 +737,28 @@ def run_pre_upgrade_script():
         CREATE FOREIGN TABLE pre_upgrade.csv_table ()
         SERVER pg_lake
         OPTIONS (path 's3://{TEST_BUCKET}/pre_upgrade/csv/data.csv');
+
+        -- A saved database GUC must be restored before validating its tables
+        ALTER DATABASE postgres SET pg_lake.allowed_azure_host_suffixes =
+            '.blob.core.windows.net,.custom.azure.test';
+        SET pg_lake.allowed_azure_host_suffixes =
+            '.blob.core.windows.net,.custom.azure.test';
+
+        -- The restore re-runs the FDW validator against the saved allowlist
+        CREATE FOREIGN TABLE pre_upgrade.azure_named_host (id int)
+        SERVER pg_lake
+        OPTIONS (path 'azure://someaccount.blob.core.windows.net/c/data.parquet', format 'parquet');
+
+        CREATE FOREIGN TABLE pre_upgrade.azure_custom_host (id int)
+        SERVER pg_lake
+        OPTIONS (path 'azure://someaccount.custom.azure.test/c/data.parquet', format 'parquet');
+
+        -- The restore replays the role setting with the globals, before the
+        -- server it names exists
+        CREATE SERVER pre_upgrade_rest TYPE 'rest' FOREIGN DATA WRAPPER iceberg_catalog
+        OPTIONS (rest_endpoint 'https://127.0.0.1:1/api/catalog');
+        CREATE ROLE pre_upgrade_rest_user;
+        ALTER ROLE pre_upgrade_rest_user SET pg_lake_iceberg.default_catalog = 'pre_upgrade_rest';
 
         -- Throw another extension into the mix
         CREATE EXTENSION postgres_fdw CASCADE;

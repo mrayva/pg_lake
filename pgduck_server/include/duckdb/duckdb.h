@@ -31,6 +31,7 @@
 #define PGDUCK_SQLSTATE_IO_ERROR "58030"
 #define PGDUCK_SQLSTATE_INVALID_PARAMETER "22023"
 #define PGDUCK_SQLSTATE_INTERNAL_ERROR "XX000"
+#define PGDUCK_SQLSTATE_PROGRAM_LIMIT_EXCEEDED "54000"
 
 struct PGSession;
 struct ResponseFormat;
@@ -45,6 +46,7 @@ typedef enum
 	DUCKDB_PG_COMMUNICATION_ERROR,
 	DUCKDB_OUT_OF_MEMORY_ERROR,
 	DUCKDB_FATAL_ERROR,
+	DUCKDB_RESULT_TOO_LARGE_ERROR,
 	DUCKDB_INVALID
 }			DuckDBStatus;
 
@@ -70,7 +72,8 @@ extern DuckDBStatus duckdb_global_init(char *databaseFilePath,
 									   bool allowExtensionInstall,
 									   char *memoryLimit,
 									   int64_t cacheOnWriteMaxSize,
-									   char *initFile);
+									   char *initFile,
+									   char *caCertFile);
 extern DuckDBStatus duckdb_session_init(DuckDBSession * duckSession,
 										struct PGSession *clientSession);
 extern DuckDBStatus duckdb_session_run_command(DuckDBSession * duckSession, const char *queryString,
@@ -80,14 +83,18 @@ extern DuckDBStatus duckdb_session_prepare(DuckDBSession * duckSession,
 										   const char *queryString,
 										   char **errorMessage);
 extern int	duckdb_session_prepared_nparams(DuckDBSession * session);
+extern bool duckdb_session_prepared_is_set(DuckDBSession * duckSession);
 extern DuckDBStatus duckdb_session_bind_varchar(DuckDBSession * duckSession,
 												int paramNumber, const char *value,
-												char **errorMessage);
+												int valueLength, char **errorMessage);
 extern DuckDBStatus duckdb_session_execute_prepared(DuckDBSession * duckSession,
 													struct ResponseFormat *responseFormat,
 													char **errorMessage);
 extern void duckdb_session_destroy_prepare(DuckDBSession * duckSession);
 extern void duckdb_session_destroy(DuckDBSession * duckSession);
+extern void duckdb_session_set_timezone(DuckDBSession * duckSession,
+										const char *timeZoneName);
+extern char *duckdb_session_get_timezone(DuckDBSession * duckSession);
 
 
 #endif

@@ -69,6 +69,8 @@ extern PGDLLEXPORT char *ReadDataSourceQuery(List *dataFilePaths,
 											 TupleDesc expectedDesc,
 											 List *formatOptions,
 											 DataFileSchema * schema,
+											 DataFileSchema * columnNameSchema,
+											 const char *fileConstants,
 											 ReadDataStats * stats,
 											 int flags);
 extern PGDLLEXPORT char *TupleDescToProjectionList(TupleDesc tupleDesc,
@@ -77,12 +79,26 @@ extern PGDLLEXPORT char *TupleDescToProjectionList(TupleDesc tupleDesc,
 												   ReadRowLocationMode readRowLocationMode,
 												   bool emitRowId,
 												   bool addCast,
-												   DataFileSchema * storageSchema);
+												   DataFileSchema * storageSchema,
+												   DataFileSchema * scanNameSchema,
+												   DataFileSchema * outputNameSchema);
+
+/*
+ * Returns a DuckDB expression converting every INTERVAL and TIMETZ leaf in
+ * `expression` from its Iceberg storage representation to the surface type
+ * PostgreSQL expects, or NULL when none is needed.  Recurses through arrays,
+ * composites, maps and domains.  Applied automatically by
+ * TupleDescToProjectionList; declared here for callers that build their own
+ * query over Iceberg-format data.
+ */
+extern PGDLLEXPORT char *BuildIcebergReadConversion(const char *expression,
+													Oid typeOid, int32 typmod);
 
 extern PGDLLEXPORT char *TupleDescToDuckDBColumnsMap(TupleDesc tupleDesc,
 													 CopyDataFormat sourceFormat,
 													 bool preferVarchar,
-													 bool skipFilename);
+													 bool skipFilename,
+													 DataFileSchema * nameSchema);
 
 extern PGDLLEXPORT char *CopyOptionsToReadCSVParams(List *copyOptions);
 extern PGDLLEXPORT void AppendReadCSVClause(StringInfo buf,

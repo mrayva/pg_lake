@@ -381,7 +381,7 @@ def test_simple_data_pruning_for_data_types(
 
     for tbl_name in table_list:
         results = run_query(
-            f"{explain_prefix} SELECT * FROM test_data_file_pruning.{table_name} WHERE col1 = {value_1} AND col2 = {value_2}",
+            f"{explain_prefix} SELECT * FROM test_data_file_pruning.{tbl_name} WHERE col1 = {value_1} AND col2 = {value_2}",
             pg_conn,
         )
         assert fetch_data_files_used(results) == "1"
@@ -406,18 +406,19 @@ def test_simple_data_pruning_for_data_types(
         )
         assert fetch_data_files_used(results) == "2"
 
-    # we don't prune based on NULL values
+    # An identity partition on either column rules out these non-null files.
+    expected_files = "0" if "identity" in partition_type else "4"
     for tbl_name in table_list:
         results = run_query(
-            f"{explain_prefix} SELECT * FROM test_data_file_pruning.{table_name} WHERE col1 IS NULL and col2 IS NULL",
+            f"{explain_prefix} SELECT * FROM test_data_file_pruning.{tbl_name} WHERE col1 IS NULL and col2 IS NULL",
             pg_conn,
         )
-        assert fetch_data_files_used(results) == "4"
+        assert fetch_data_files_used(results) == expected_files
 
-    # we don't prune based on NULL values
+    # All four files contain non-null values in both columns.
     for tbl_name in table_list:
         results = run_query(
-            f"{explain_prefix} SELECT * FROM test_data_file_pruning.{table_name} WHERE col1 IS NOT NULL and col2 IS NOT NULL",
+            f"{explain_prefix} SELECT * FROM test_data_file_pruning.{tbl_name} WHERE col1 IS NOT NULL and col2 IS NOT NULL",
             pg_conn,
         )
         assert fetch_data_files_used(results) == "4"
@@ -434,7 +435,7 @@ def test_simple_data_pruning_for_data_types(
     value_1 = f"'{rows[0][0]}'" if needs_quote else f"{rows[0][0]}"
     for tbl_name in table_list:
         results = run_query(
-            f"{explain_prefix} SELECT *FROM test_data_file_pruning.{table_name} WHERE col1 >= {value_1} and col1 <= {value_1}",
+            f"{explain_prefix} SELECT *FROM test_data_file_pruning.{tbl_name} WHERE col1 >= {value_1} and col1 <= {value_1}",
             pg_conn,
         )
         assert fetch_data_files_used(results) == "2"
@@ -445,7 +446,7 @@ def test_simple_data_pruning_for_data_types(
 
     for tbl_name in table_list:
         results = run_query(
-            f"{explain_prefix} SELECT *FROM test_data_file_pruning.{table_name} WHERE col1 IS DISTINCT FROM {value_1}",
+            f"{explain_prefix} SELECT *FROM test_data_file_pruning.{tbl_name} WHERE col1 IS DISTINCT FROM {value_1}",
             pg_conn,
         )
         assert fetch_data_files_used(results) == "4"
@@ -456,17 +457,25 @@ def test_simple_data_pruning_for_data_types(
 
     for tbl_name in table_list:
         results = run_query(
-            f"{explain_prefix} SELECT *FROM test_data_file_pruning.{table_name} WHERE col1 IN ({value_1}, {value_2})",
+            f"{explain_prefix} SELECT *FROM test_data_file_pruning.{tbl_name} WHERE col1 IN ({value_1}, {value_2})",
             pg_conn,
         )
         assert fetch_data_files_used(results) == "4"
 
-    # we should not prune two files given we only cover one value
+    # We should prune two files given we only cover one value.
     value_1 = f"'{rows[0][0]}'" if needs_quote else f"{rows[0][0]}"
 
     for tbl_name in table_list:
+        # Iceberg represents timetz as time in inferred schemas.
+        array_type = column_type
+        if column_type == "timetz" and tbl_name in (
+            f"{table_name}_external",
+            f"{table_name}_object_store_read_only",
+        ):
+            array_type = "time"
+
         results = run_query(
-            f"{explain_prefix} SELECT *FROM test_data_file_pruning.{table_name} WHERE col1 = ANY(ARRAY[{value_1}]::{column_type}[])",
+            f"{explain_prefix} SELECT *FROM test_data_file_pruning.{tbl_name} WHERE col1 = ANY(ARRAY[{value_1}]::{array_type}[])",
             pg_conn,
         )
         assert fetch_data_files_used(results) == "2"
@@ -476,7 +485,7 @@ def test_simple_data_pruning_for_data_types(
 
     for tbl_name in table_list:
         results = run_query(
-            f"{explain_prefix} SELECT *FROM test_data_file_pruning.{table_name} WHERE col1 BETWEEN {value_1} and {value_1}",
+            f"{explain_prefix} SELECT *FROM test_data_file_pruning.{tbl_name} WHERE col1 BETWEEN {value_1} and {value_1}",
             pg_conn,
         )
         assert fetch_data_files_used(results) == "2"
@@ -487,7 +496,7 @@ def test_simple_data_pruning_for_data_types(
 
         for tbl_name in table_list:
             results = run_query(
-                f"{explain_prefix} SELECT *FROM test_data_file_pruning.{table_name} WHERE col1 NOT BETWEEN {value_1} and {value_1}",
+                f"{explain_prefix} SELECT *FROM test_data_file_pruning.{tbl_name} WHERE col1 NOT BETWEEN {value_1} and {value_1}",
                 pg_conn,
             )
             assert fetch_data_files_used(results) == "2"
@@ -498,7 +507,7 @@ def test_simple_data_pruning_for_data_types(
         value_1 = f"'{rows[2][0]}'" if needs_quote else f"{rows[2][0]}"
         for tbl_name in table_list:
             results = run_query(
-                f"{explain_prefix} SELECT *FROM test_data_file_pruning.{table_name} WHERE col1 NOT IN ({value_1}, {value_2})",
+                f"{explain_prefix} SELECT *FROM test_data_file_pruning.{tbl_name} WHERE col1 NOT IN ({value_1}, {value_2})",
                 pg_conn,
             )
             assert fetch_data_files_used(results) == "2"
@@ -507,7 +516,7 @@ def test_simple_data_pruning_for_data_types(
         value_1 = f"'{rows[0][0]}'" if needs_quote else f"{rows[0][0]}"
         for tbl_name in table_list:
             results = run_query(
-                f"{explain_prefix} SELECT *FROM test_data_file_pruning.{table_name} WHERE col1 < {value_1} and col1 > {value_1}",
+                f"{explain_prefix} SELECT *FROM test_data_file_pruning.{tbl_name} WHERE col1 < {value_1} and col1 > {value_1}",
                 pg_conn,
             )
             assert fetch_data_files_used(results) == "0"
@@ -950,12 +959,11 @@ def test_pruning_for_null_values(
     )
     assert fetch_data_files_used(results) == "2"
 
-    # IS NULL does not have impact on the pruning
-    results = run_query(
-        f"{explain_prefix} SELECT * FROM test_pruning_for_null_values.nulls WHERE col1 IS NULL",
-        pg_conn,
-    )
-    assert fetch_data_files_used(results) == "4"
+    # IS NULL scans only the two null partition files.
+    query = "SELECT col1 FROM test_pruning_for_null_values.nulls WHERE col1 IS NULL"
+    results = run_query(explain_prefix + query, pg_conn)
+    assert fetch_data_files_used(results) == "2"
+    assert [row[0] for row in run_query(query, pg_conn)] == [None, None]
 
     # IS [NOT] NULL does have impact on the pruning
     results = run_query(
@@ -1804,6 +1812,74 @@ def test_pruning_for_coercions_numeric(
     pg_conn.rollback()
 
 
+@pytest.mark.parametrize("width", [10, 1000, 100000])
+def test_pruning_smallint_truncate_edge_values(
+    s3,
+    disable_data_file_pruning,
+    pg_conn,
+    extension,
+    with_default_location,
+    width,
+):
+    run_command(
+        f"""
+        CREATE SCHEMA test_pruning_smallint_truncate;
+        CREATE TABLE test_pruning_smallint_truncate.tbl (col1 smallint)
+            USING iceberg WITH (autovacuum_enabled='False', partition_by='truncate({width}, col1)');
+        INSERT INTO test_pruning_smallint_truncate.tbl VALUES (-32768), (0), (32500), (32767);
+    """,
+        pg_conn,
+    )
+
+    for value in [-32768, 0, 32500, 32767]:
+        query = f"SELECT * FROM test_pruning_smallint_truncate.tbl WHERE col1 = {value}"
+
+        assert run_query(query, pg_conn) == [[value]]
+
+        results = run_query(f"EXPLAIN (analyze, verbose, format json) {query}", pg_conn)
+        assert int(fetch_data_files_used(results)) == 1
+
+    pg_conn.rollback()
+
+
+@pytest.mark.parametrize(
+    "col_type, min_value, max_value",
+    [
+        ("int", -2147483648, 2147483647),
+        ("bigint", -9223372036854775808, 9223372036854775807),
+    ],
+)
+@pytest.mark.parametrize("width", [10, 1000])
+def test_pruning_int_truncate_edge_values(
+    s3,
+    disable_data_file_pruning,
+    pg_conn,
+    extension,
+    with_default_location,
+    col_type,
+    min_value,
+    max_value,
+    width,
+):
+    run_command(
+        f"""
+        CREATE SCHEMA test_pruning_int_truncate;
+        CREATE TABLE test_pruning_int_truncate.tbl (col1 {col_type})
+            USING iceberg WITH (autovacuum_enabled='False', partition_by='truncate({width}, col1)');
+        INSERT INTO test_pruning_int_truncate.tbl
+            VALUES ('{min_value}'), ('0'), ('{max_value}');
+    """,
+        pg_conn,
+    )
+
+    for value in [min_value, 0, max_value]:
+        query = f"SELECT * FROM test_pruning_int_truncate.tbl WHERE col1 = '{value}'::{col_type}"
+
+        assert run_query(query, pg_conn) == [[value]]
+
+    pg_conn.rollback()
+
+
 # Time-types to exercise
 column_types_temporal = ["date", "timestamp"]
 
@@ -2304,6 +2380,48 @@ def test_partition_pruning_after_type_promotion(
     pg_conn.commit()
 
 
+@pytest.mark.parametrize("composite_column_first", [False, True])
+def test_partition_pruning_when_field_ids_differ_from_attnums(
+    s3,
+    disable_data_file_pruning,
+    pg_conn,
+    extension,
+    with_default_location,
+    composite_column_first,
+):
+    """The fields of a composite column take field ids too, so a column after
+    it has a field id above its attribute number."""
+    schema = "prune_field_id_attnum"
+    columns = "id int, pair prune_field_id_attnum.pair, region text"
+    if not composite_column_first:
+        columns = "id int, region text"
+    run_command(f"CREATE SCHEMA {schema}", pg_conn)
+    run_command(f"CREATE TYPE {schema}.pair AS (x int, y int)", pg_conn)
+    run_command(
+        f"CREATE TABLE {schema}.t ({columns}) USING iceberg WITH (partition_by = 'region')",
+        pg_conn,
+    )
+    for id, region in [(1, "a"), (2, "b"), (3, "c")]:
+        run_command(
+            f"INSERT INTO {schema}.t (id, region) VALUES ({id}, '{region}')", pg_conn
+        )
+    pg_conn.commit()
+
+    try:
+        results = run_query(
+            f"EXPLAIN (analyze, verbose, format json) SELECT id FROM {schema}.t WHERE region = 'a'",
+            pg_conn,
+        )
+        assert fetch_data_files_used(results) == "1"
+        assert run_query(f"SELECT id FROM {schema}.t WHERE region = 'a'", pg_conn) == [
+            [1]
+        ]
+    finally:
+        pg_conn.rollback()
+        run_command(f"DROP SCHEMA {schema} CASCADE", pg_conn)
+        pg_conn.commit()
+
+
 # this test file aims to ensure partition pruning works
 @pytest.fixture(scope="module")
 def disable_data_file_pruning(superuser_conn):
@@ -2369,6 +2487,64 @@ def test_pruning_external_table_with_dropped_partition_field(
     assert int(fetch_data_files_used(results)) == 6
 
     pg_conn.rollback()
+
+
+def test_pruning_truncate_partition_after_int_promoted_to_long(
+    installcheck,
+    s3,
+    pg_conn,
+    extension,
+    spark_session,
+    disable_data_file_pruning,
+):
+    """Manifests written before the promotion store the partition values as
+    ints."""
+    if installcheck:
+        return
+
+    table_name = "public.test_truncate_partition_int_to_long"
+    spark_session.sql(
+        f"CREATE TABLE {table_name} (id bigint, x int) USING iceberg "
+        "PARTITIONED BY (truncate(10, x))"
+    )
+    spark_session.sql(
+        f"INSERT INTO {table_name} VALUES (1, 5), (2, 15), (3, 25), (5, -5)"
+    )
+    spark_session.sql(f"ALTER TABLE {table_name} ALTER COLUMN x TYPE bigint")
+    spark_session.sql(f"INSERT INTO {table_name} VALUES (4, 35)")
+    metadata_location = (
+        spark_session.sql(
+            f"SELECT file FROM {table_name}.metadata_log_entries ORDER BY timestamp DESC"
+        )
+        .collect()[0]
+        .file
+    )
+
+    try:
+        run_command(
+            f"""
+            CREATE FOREIGN TABLE test_truncate_partition_int_to_long ()
+            SERVER pg_lake
+            OPTIONS (path '{metadata_location}', format 'iceberg')
+            """,
+            pg_conn,
+        )
+
+        for id, x in [(1, 5), (2, 15), (3, 25), (4, 35), (5, -5)]:
+            assert run_query(
+                f"SELECT id FROM test_truncate_partition_int_to_long WHERE x = {x}",
+                pg_conn,
+            ) == [[id]]
+
+        results = run_query(
+            "EXPLAIN (verbose, format json) "
+            "SELECT * FROM test_truncate_partition_int_to_long WHERE x = 15",
+            pg_conn,
+        )
+        assert int(fetch_data_files_used(results)) == 1
+    finally:
+        pg_conn.rollback()
+        spark_session.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
 @pytest.fixture(scope="module")

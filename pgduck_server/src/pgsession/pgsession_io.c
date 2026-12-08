@@ -26,6 +26,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
@@ -45,7 +46,14 @@
 #include "utils/pgduck_log_utils.h"
 #include "utils/pg_log_utils.h"
 
+/* error text sent to clients is clipped to this many bytes */
+#define MAX_ERROR_MESSAGE_LENGTH 65536
+#define ERROR_MESSAGE_TRUNCATED_SUFFIX "... (truncated)"
+
 static int	process_cancel_request(char *startupPacketBuf, int startupPacketLen);
+static char *get_startup_timezone(const char *startupPacketBuf, int32 startupPacketLen);
+static char *get_options_timezone(const char *options);
+static char *clip_error_message(const char *message);
 
 
 /*
@@ -353,8 +361,114 @@ pgsession_read_startup_packet(PGSession * pgSession)
 		}
 	}
 
+	if (PG_PROTOCOL_MAJOR(proto) == 3)
+		pgSession->startupTimeZone = get_startup_timezone(startupPacketBuf,
+														  startupPacketLen);
+
 	pg_free(startupPacketBuf);
 	return OK;
+}
+
+
+/*
+ * get_startup_timezone returns the TimeZone that the options parameter of the
+ * given startup packet sets, or NULL. Other settings in the options are
+ * ignored, as pgduck_server ignores the other parameters.
+ */
+static char *
+get_startup_timezone(const char *startupPacketBuf, int32 startupPacketLen)
+{
+	char	   *timeZoneName = NULL;
+	int32		offset = sizeof(ProtocolVersion);
+
+	/* the body is NUL-terminated name/value pairs, then an empty name */
+	while (offset < startupPacketLen)
+	{
+		const char *name = startupPacketBuf + offset;
+
+		if (*name == '\0')
+			break;
+
+		int32		valueOffset = offset + (int32) strlen(name) + 1;
+
+		if (valueOffset >= startupPacketLen)
+			break;
+
+		const char *value = startupPacketBuf + valueOffset;
+
+		if (strcmp(name, "options") == 0)
+		{
+			char	   *optionsTimeZone = get_options_timezone(value);
+
+			if (optionsTimeZone != NULL)
+			{
+				pg_free(timeZoneName);
+				timeZoneName = optionsTimeZone;
+			}
+		}
+
+		offset = valueOffset + (int32) strlen(value) + 1;
+	}
+
+	return timeZoneName;
+}
+
+
+/*
+ * get_options_timezone returns the TimeZone that the given options set with
+ * -c TimeZone=<zone> or --TimeZone=<zone>, or NULL. As in PostgreSQL, white
+ * space separates the options unless a backslash escapes it, and the last
+ * setting wins.
+ */
+static char *
+get_options_timezone(const char *options)
+{
+	char	   *timeZoneName = NULL;
+	bool		nextIsSetting = false;
+	const char *position = options;
+
+	while (*position != '\0')
+	{
+		while (isspace((unsigned char) *position))
+			position++;
+
+		if (*position == '\0')
+			break;
+
+		StringInfoData option;
+
+		initStringInfo(&option);
+
+		while (*position != '\0' && !isspace((unsigned char) *position))
+		{
+			if (*position == '\\' && position[1] != '\0')
+				position++;
+
+			appendStringInfoChar(&option, *position++);
+		}
+
+		const char *setting = NULL;
+
+		if (nextIsSetting)
+		{
+			setting = option.data;
+			nextIsSetting = false;
+		}
+		else if (strcmp(option.data, "-c") == 0)
+			nextIsSetting = true;
+		else if (strncmp(option.data, "-c", 2) == 0 || strncmp(option.data, "--", 2) == 0)
+			setting = option.data + 2;
+
+		if (setting != NULL && pg_strncasecmp(setting, "timezone=", 9) == 0)
+		{
+			pg_free(timeZoneName);
+			timeZoneName = pg_strdup(setting + 9);
+		}
+
+		pg_free(option.data);
+	}
+
+	return timeZoneName;
 }
 
 
@@ -723,6 +837,32 @@ pgsession_get_byte(PGSession * pgSession)
 
 
 /*
+ * clip_error_message returns a copy of message truncated to
+ * MAX_ERROR_MESSAGE_LENGTH bytes on a UTF-8 boundary, or NULL if it fits.
+ */
+static char *
+clip_error_message(const char *message)
+{
+	size_t		length = strlen(message);
+
+	if (length <= MAX_ERROR_MESSAGE_LENGTH)
+		return NULL;
+
+	length = MAX_ERROR_MESSAGE_LENGTH;
+	while (length > 0 && ((unsigned char) message[length] & 0xC0) == 0x80)
+		length--;
+
+	char	   *clipped = pg_malloc(length + sizeof(ERROR_MESSAGE_TRUNCATED_SUFFIX));
+
+	memcpy(clipped, message, length);
+	memcpy(clipped + length, ERROR_MESSAGE_TRUNCATED_SUFFIX,
+		   sizeof(ERROR_MESSAGE_TRUNCATED_SUFFIX));
+
+	return clipped;
+}
+
+
+/*
  * pgsession_send_postgres_error sends an error to the client. A NULL sqlState
  * reports feature_not_supported.
  *
@@ -734,6 +874,7 @@ pgsession_send_postgres_error(PGSession * pgSession, int errSev, char *errorMess
 							  const char *sqlState)
 {
 	StringInfoData msgBuffer;
+	char	   *clippedMessage = NULL;
 
 	bool		codeFound = false;
 	const char *errSevStr = GetErrorCodeStr(errSev, &codeFound);
@@ -757,11 +898,18 @@ pgsession_send_postgres_error(PGSession * pgSession, int errSev, char *errorMess
 	/* M field is required per protocol, so always send something */
 	pq_sendbyte(&msgBuffer, PG_DIAG_MESSAGE_PRIMARY);
 	if (errorMessage)
-		pq_sendstring(&msgBuffer, errorMessage);
+	{
+		/* errors can echo whole result values; clip to avoid the exit() */
+		clippedMessage = clip_error_message(errorMessage);
+		pq_sendstring(&msgBuffer, clippedMessage != NULL ? clippedMessage : errorMessage);
+	}
 	else
 		pq_sendstring(&msgBuffer, _("missing error text"));
 
 	pq_sendbyte(&msgBuffer, '\0');	/* terminator */
+
+	if (clippedMessage != NULL)
+		pg_free(clippedMessage);
 
 	if (!IsOK(pq_endmessage(pgSession, &msgBuffer)))
 		return EOF;

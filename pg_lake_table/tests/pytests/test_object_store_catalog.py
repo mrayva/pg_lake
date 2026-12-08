@@ -1667,6 +1667,71 @@ def test_object_store_catalog_periodic_rewrite(
         superuser_conn.autocommit = False
 
 
+# A failed catalog export must name itself. The periodic export runs in the
+# vacuum worker, which demotes the error to a WARNING, so the message text is
+# the only thing a log collector has to recognize it by, and the underlying
+# storage error says nothing about the catalog. Point the catalog at a bucket
+# that does not exist and check the prefix survives all the way out, with the
+# original storage error still attached.
+def test_catalog_export_failure_is_prefixed(
+    pg_conn,
+    superuser_conn,
+    s3,
+    extension,
+    with_default_location,
+    adjust_object_store_settings,
+):
+    missing_bucket = "pg-lake-no-such-bucket-for-catalog-export"
+
+    superuser_conn.autocommit = True
+    run_command(
+        "ALTER SYSTEM SET pg_lake_iceberg.object_store_catalog_location_prefix = "
+        f"'s3://{missing_bucket}'",
+        superuser_conn,
+    )
+    run_command("SELECT pg_reload_conf()", superuser_conn)
+    superuser_conn.autocommit = False
+    wait_for_reloaded_settings(
+        [superuser_conn],
+        {
+            "pg_lake_iceberg.object_store_catalog_location_prefix": f"s3://{missing_bucket}"
+        },
+    )
+
+    try:
+        err = run_command(
+            "SELECT lake_iceberg.force_push_object_store_catalog()",
+            superuser_conn,
+            raise_error=False,
+        )
+        superuser_conn.rollback()
+
+        assert err is not None, "pushing the catalog to a missing bucket succeeded"
+        assert "pg_lake_iceberg: object store catalog export failed" in str(
+            err
+        ), f"catalog export error is not recognizable in the log: {err}"
+        # the storage error itself has to survive the prefixing, otherwise the
+        # message says something failed without saying why
+        assert missing_bucket in str(
+            err
+        ), f"catalog export error lost the underlying storage error: {err}"
+    finally:
+        superuser_conn.autocommit = True
+        run_command(
+            "ALTER SYSTEM SET pg_lake_iceberg.object_store_catalog_location_prefix = "
+            f"'s3://{TEST_BUCKET}'",
+            superuser_conn,
+        )
+        run_command("SELECT pg_reload_conf()", superuser_conn)
+        superuser_conn.autocommit = False
+        wait_for_reloaded_settings(
+            [superuser_conn],
+            {
+                "pg_lake_iceberg.object_store_catalog_location_prefix": f"s3://{TEST_BUCKET}"
+            },
+        )
+
+
 # An Azure object that is overwritten in place must never be observable as
 # zero bytes: pg_lake rewrites catalog.json in place and never writes an empty
 # catalog, so a reader that sees 0 bytes is looking at an in-flight write. The
@@ -1989,3 +2054,398 @@ def set_catalog_prefixes(read_only_prefix="_catalog", read_write_prefix="_catalo
     )
 
     run_command("SELECT pg_reload_conf()", superuser_conn)
+
+
+# The object store catalog export resolves the schema and name of every table it
+# publishes with lake_table.get_table_schema() and lake_table.get_table_name().
+# Those two used to be VOLATILE, so each call took a fresh snapshot of its own and
+# a DDL that committed while the export query was running changed what they
+# returned. A DROP TABLE made both return NULL for a table that same query could
+# still see, and the export published an entry with an empty namespace and table
+# name; a reader that validates the entries rejects the whole file, so one dropped
+# table stopped the refresh of every table in the database. A transaction that
+# renamed a table and moved it to another schema was worse than stale: the two
+# calls could land on either side of that commit and publish a namespace and name
+# pair that never existed together.
+#
+# A row lock makes the window deterministic. The lookup query takes its snapshot
+# before it blocks on the gate row, and the DDL commits while it waits, so both
+# lookups must still report the state that snapshot saw.
+@pytest.mark.parametrize(
+    "concurrent_ddl",
+    [
+        "DROP TABLE lookup_snapshot.victim",
+        # one transaction, two catalog changes: with a snapshot per call the
+        # lookups can pick up the rename without the schema change
+        "ALTER TABLE lookup_snapshot.victim RENAME TO moved;"
+        " ALTER TABLE lookup_snapshot.moved SET SCHEMA lookup_snapshot_other",
+    ],
+    ids=["drop", "rename_and_move"],
+)
+def test_table_lookups_use_the_caller_snapshot(pg_conn, extension, concurrent_ddl):
+    run_command(
+        "DROP SCHEMA IF EXISTS lookup_snapshot, lookup_snapshot_other CASCADE", pg_conn
+    )
+    run_command("CREATE SCHEMA lookup_snapshot", pg_conn)
+    run_command("CREATE SCHEMA lookup_snapshot_other", pg_conn)
+    run_command("CREATE TABLE lookup_snapshot.victim(a int)", pg_conn)
+    run_command("CREATE TABLE lookup_snapshot.gate(id int PRIMARY KEY)", pg_conn)
+    run_command("INSERT INTO lookup_snapshot.gate VALUES (1)", pg_conn)
+    pg_conn.commit()
+
+    victim_oid = run_query("SELECT 'lookup_snapshot.victim'::regclass::oid", pg_conn)[
+        0
+    ][0]
+
+    # hold the gate row, so the lookup query below blocks on it
+    run_query("SELECT id FROM lookup_snapshot.gate WHERE id = 1 FOR UPDATE", pg_conn)
+
+    reader_conn = open_pg_conn()
+    lookup_result = []
+    lookup_error = []
+
+    def run_lookup():
+        try:
+            # pass the oid rather than the name: the name may be gone or changed
+            # by the time this query is unblocked, and we want to reach the lookups
+            lookup_result.extend(
+                run_query(
+                    f"""
+                    SELECT lake_table.get_table_schema({victim_oid}::regclass),
+                           lake_table.get_table_name({victim_oid}::regclass)
+                    FROM (
+                        SELECT id FROM lookup_snapshot.gate WHERE id = 1 FOR UPDATE
+                    ) gate
+                    """,
+                    reader_conn,
+                )[0]
+            )
+        except Exception as error:
+            lookup_error.append(error)
+
+    lookup = threading.Thread(target=run_lookup)
+    lookup.start()
+
+    try:
+        waiting = 0
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            waiting = run_query(
+                """
+                SELECT count(*) FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND pid <> pg_backend_pid()
+                  AND cardinality(pg_blocking_pids(pid)) > 0
+                """,
+                pg_conn,
+            )[0][0]
+            if waiting > 0:
+                break
+            time.sleep(0.1)
+
+        assert waiting > 0, "lookup query never blocked on the gate row"
+
+        # this commits while the lookup query waits, so it is invisible to that
+        # query's snapshot but visible to any snapshot taken after it
+        run_command(concurrent_ddl, pg_conn)
+        pg_conn.commit()
+
+        lookup.join(timeout=30)
+        assert not lookup.is_alive(), "lookup query did not finish"
+    finally:
+        reader_conn.close()
+
+    assert not lookup_error, f"lookup query failed: {lookup_error}"
+    assert lookup_result == ["lookup_snapshot", "victim"], (
+        f"concurrent DDL changed the table lookups to {lookup_result}, which the "
+        f"catalog export would publish as a table that never existed"
+    )
+
+    run_command(
+        "DROP SCHEMA IF EXISTS lookup_snapshot, lookup_snapshot_other CASCADE", pg_conn
+    )
+    pg_conn.commit()
+
+
+def test_enable_object_store_catalog_requires_restart(superuser_conn, extension):
+    # The catalog export worker exits for good when the setting is off, which
+    # only holds if the setting cannot be turned on again without a restart.
+    superuser_conn.rollback()
+    context = run_query(
+        "SELECT context FROM pg_settings "
+        "WHERE name = 'pg_lake_iceberg.enable_object_store_catalog'",
+        superuser_conn,
+    )[0][0]
+    assert context == "postmaster"
+
+    error = run_command(
+        "SET pg_lake_iceberg.enable_object_store_catalog = 'off'",
+        superuser_conn,
+        raise_error=False,
+    )
+    assert "cannot be changed without restarting the server" in str(error)
+    superuser_conn.rollback()
+
+
+# Snowflake stores case-insensitive names in uppercase, so a table it wrote
+# needs quoted identifiers in Postgres unless lowercase_column_names is set
+def test_read_only_lowercase_column_names(
+    pg_conn, s3, extension, with_default_location, adjust_object_store_settings
+):
+    run_command(
+        """
+        CREATE SCHEMA object_store_sc1;
+        CREATE TYPE object_store_sc1.address AS ("CITY" text, "ZIP" int);
+        CREATE TABLE object_store_sc1.tbl_1(
+            "ID" int,
+            "Name" text,
+            "HOME" object_store_sc1.address,
+            "PREVIOUS" object_store_sc1.address[]
+        ) USING iceberg WITH (catalog='object_store');
+        INSERT INTO object_store_sc1.tbl_1
+        SELECT i, 'name_' || i,
+               ROW('city_' || i, i)::object_store_sc1.address,
+               ARRAY[ROW('old_' || i, -i)::object_store_sc1.address]
+        FROM generate_series(1,10) i;
+
+        CREATE TABLE object_store_sc1.tbl_2("ID" int, "Name" text)
+        USING iceberg WITH (catalog='object_store');
+        INSERT INTO object_store_sc1.tbl_2 SELECT i, 'name_' || i FROM generate_series(1,10) i;
+
+        CREATE TABLE object_store_sc1.tbl_3("ID" int, id int)
+        USING iceberg WITH (catalog='object_store');
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+    for table_name in ["tbl_1", "tbl_2", "tbl_3"]:
+        wait_until_object_store_writable_table_pushed(
+            pg_conn, "object_store_sc1", table_name
+        )
+
+    run_command(
+        """
+        CREATE SCHEMA object_store_sc2;
+        CREATE TABLE object_store_sc2.lowered () USING iceberg
+        WITH (catalog='object_store', read_only=True, catalog_namespace='object_store_sc1',
+              catalog_table_name='tbl_1', lowercase_column_names=True);
+        CREATE TABLE object_store_sc2.unchanged () USING iceberg
+        WITH (catalog='object_store', read_only=True, catalog_namespace='object_store_sc1',
+              catalog_table_name='tbl_1');
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    column_names_query = """
+        SELECT attname FROM pg_attribute
+        WHERE attrelid = '{}'::regclass AND attnum > 0 AND NOT attisdropped
+        ORDER BY attnum
+    """
+    columns = run_query(column_names_query.format("object_store_sc2.lowered"), pg_conn)
+    assert [row[0] for row in columns] == ["id", "name", "home", "previous"]
+
+    columns = run_query(
+        column_names_query.format("object_store_sc2.unchanged"), pg_conn
+    )
+    assert [row[0] for row in columns] == ["ID", "Name", "HOME", "PREVIOUS"]
+
+    # the composite type inferred for the struct has lowercase attributes too
+    struct_fields = run_query(
+        """
+        SELECT field.attname
+        FROM pg_attribute column_attr
+        JOIN pg_type struct_type ON struct_type.oid = column_attr.atttypid
+        JOIN pg_attribute field ON field.attrelid = struct_type.typrelid
+        WHERE column_attr.attrelid = 'object_store_sc2.lowered'::regclass
+          AND column_attr.attname = 'home' AND field.attnum > 0
+        ORDER BY field.attnum
+        """,
+        pg_conn,
+    )
+    assert [row[0] for row in struct_fields] == ["city", "zip"]
+
+    # struct fields are reachable by lowercase name in projections and filters
+    lowered_rows = """
+        SELECT id, name, (home).city, (home).zip, (previous[1]).city, (previous[1]).zip
+        FROM object_store_sc2.lowered WHERE (home).zip > 5 ORDER BY id
+    """
+    lowered = run_query(lowered_rows, pg_conn)
+    source = run_query(
+        """
+        SELECT "ID", "Name", ("HOME")."CITY", ("HOME")."ZIP",
+               ("PREVIOUS"[1])."CITY", ("PREVIOUS"[1])."ZIP"
+        FROM object_store_sc1.tbl_1 WHERE ("HOME")."ZIP" > 5 ORDER BY "ID"
+        """,
+        pg_conn,
+    )
+    assert len(lowered) == 5
+    assert lowered == source
+
+    unchanged = run_query(
+        """
+        SELECT "ID", "Name", ("HOME")."CITY", ("HOME")."ZIP",
+               ("PREVIOUS"[1])."CITY", ("PREVIOUS"[1])."ZIP"
+        FROM object_store_sc2.unchanged WHERE ("HOME")."ZIP" > 5 ORDER BY "ID"
+        """,
+        pg_conn,
+    )
+    assert unchanged == source
+
+    # pushdown writes bind the target's field ids to the lowercased names
+    run_command(
+        """
+        CREATE TABLE object_store_sc2.target (LIKE object_store_sc2.lowered)
+        USING iceberg WITH (catalog='object_store');
+        """,
+        pg_conn,
+    )
+    insert_select = """
+        INSERT INTO object_store_sc2.target
+        SELECT * FROM object_store_sc2.lowered WHERE (home).zip > 5
+    """
+    assert_query_pushdownable(insert_select, pg_conn)
+    run_command(insert_select, pg_conn)
+    pg_conn.commit()
+    assert run_query(lowered_rows.replace("lowered", "target"), pg_conn) == source
+
+    # explicitly listed columns are matched against the lowercased names
+    run_command(
+        """
+        CREATE TABLE object_store_sc2.explicit (id int, name text) USING iceberg
+        WITH (catalog='object_store', read_only=True, catalog_namespace='object_store_sc1',
+              catalog_table_name='tbl_2', lowercase_column_names=True);
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    result = run_query(
+        "SELECT id, name FROM object_store_sc2.explicit WHERE id = 3", pg_conn
+    )
+    assert result == [[3, "name_3"]]
+
+    # names that differ only in case cannot both be lowercased
+    error = run_command(
+        """
+        CREATE TABLE object_store_sc2.colliding () USING iceberg
+        WITH (catalog='object_store', read_only=True, catalog_namespace='object_store_sc1',
+              catalog_table_name='tbl_3', lowercase_column_names=True);
+        """,
+        pg_conn,
+        raise_error=False,
+    )
+    assert 'Iceberg field "id" collides with another field' in str(error)
+    pg_conn.rollback()
+
+    # pg_lake writes the names of its own tables, so there is nothing to fold
+    error = run_command(
+        """
+        CREATE TABLE object_store_sc2.writable (a int) USING iceberg
+        WITH (catalog='object_store', lowercase_column_names=True);
+        """,
+        pg_conn,
+        raise_error=False,
+    )
+    assert (
+        '"lowercase_column_names" option is only valid for read-only rest and object_store catalog tables'
+        in str(error)
+    )
+    pg_conn.rollback()
+
+    # the column names were fixed at creation, so the option cannot change
+    for table_name, action in [("lowered", "SET"), ("unchanged", "ADD")]:
+        error = run_command(
+            f"ALTER FOREIGN TABLE object_store_sc2.{table_name} "
+            f"OPTIONS ({action} lowercase_column_names 'false')",
+            pg_conn,
+            raise_error=False,
+        )
+        assert "The following table options can be changed" in str(error)
+        pg_conn.rollback()
+
+    run_command("DROP SCHEMA object_store_sc1, object_store_sc2 CASCADE", pg_conn)
+    pg_conn.commit()
+
+
+def test_force_push_sees_latest_in_repeatable_read(
+    pg_conn,
+    superuser_conn,
+    s3,
+    extension,
+    with_default_location,
+    adjust_object_store_settings,
+):
+    """
+    Verify that force_push_object_store_catalog always exports the latest
+    committed catalog state, even when the caller is in a REPEATABLE READ
+    transaction that started before the newest table was committed.
+
+    The background export has already published both tables by the time the
+    force-push runs, so a force-push on a stale snapshot is visible as
+    tbl_after disappearing from catalog.json again.
+    """
+    run_command("CREATE SCHEMA object_store_sc1", pg_conn)
+    run_command(
+        "CREATE TABLE object_store_sc1.tbl_before(a int) "
+        "USING iceberg WITH (catalog='object_store')",
+        pg_conn,
+    )
+    pg_conn.commit()
+    wait_until_object_store_writable_table_pushed(
+        pg_conn, "object_store_sc1", "tbl_before"
+    )
+
+    # A second connection pins a REPEATABLE READ snapshot that does NOT
+    # include tbl_after.  Everything that uses it runs under try/finally: the
+    # force-push below reads lake_iceberg.tables_internal, and those locks are
+    # only released at end of transaction, so an assertion failure that left
+    # the transaction open would block this module's teardown DROP EXTENSION
+    # indefinitely rather than just failing the test.
+    rr_conn = open_pg_conn()
+    try:
+        rr_conn.autocommit = False
+        run_command("BEGIN ISOLATION LEVEL REPEATABLE READ", rr_conn)
+        # read something to pin the snapshot
+        run_query("SELECT 1", rr_conn)
+
+        # On the first connection, create a second table and commit.
+        run_command(
+            "CREATE TABLE object_store_sc1.tbl_after(a int) "
+            "USING iceberg WITH (catalog='object_store')",
+            pg_conn,
+        )
+        pg_conn.commit()
+        wait_until_object_store_writable_table_pushed(
+            pg_conn, "object_store_sc1", "tbl_after"
+        )
+
+        # Force-push from the REPEATABLE READ connection.  Before the fix this
+        # rewrote catalog.json from the stale transaction snapshot, dropping
+        # tbl_after from the exported catalog.
+        run_command("SELECT lake_iceberg.force_push_object_store_catalog()", rr_conn)
+    finally:
+        rr_conn.rollback()
+        rr_conn.close()
+
+    # Read catalog.json from storage and check both tables are present.
+    dbname = run_query("SELECT current_database()", pg_conn)[0][0]
+    prefix = run_query(
+        "SHOW pg_lake_iceberg.internal_object_store_catalog_prefix",
+        superuser_conn,
+    )[0][0]
+    superuser_conn.commit()
+    key = f"{prefix}/catalog/{dbname}/catalog.json"
+    catalog = json.loads(s3.get_object(Bucket=TEST_BUCKET, Key=key)["Body"].read())
+
+    table_names = {t["table-name"] for t in catalog["tables"]}
+    assert (
+        "tbl_before" in table_names
+    ), f"tbl_before missing from catalog: {table_names}"
+    assert "tbl_after" in table_names, (
+        f"tbl_after missing from catalog after force-push from REPEATABLE READ "
+        f"transaction: {table_names}"
+    )
+
+    run_command("DROP SCHEMA object_store_sc1 CASCADE", pg_conn)
+    pg_conn.commit()

@@ -21,13 +21,17 @@
 #include "access/table.h"
 #include "pg_lake/extensions/postgis.h"
 #include "pg_lake/iceberg/catalog.h"
+#include "pg_lake/fdw/schema_operations/register_field_ids.h"
+#include "pg_lake/pgduck/duckdb_identifier.h"
 #include "pg_lake/planner/insert_select.h"
 #include "pg_lake/planner/query_pushdown.h"
 #include "pg_lake/fdw/partition_pushdown.h"
 #include "pg_lake/fdw/partition_transform.h"
 #include "pg_lake/partitioning/partition_by_parser.h"
+#include "pg_lake/pgduck/iceberg_validation.h"
 #include "pg_lake/pgduck/map.h"
 #include "pg_lake/pgduck/numeric.h"
+#include "pg_lake/pgduck/query_engine.h"
 #include "pg_lake/util/rel_utils.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -42,6 +46,7 @@ static RangeTblEntry *GetSelectRteFromInsertSelect(Query *query);
 static RangeTblEntry *GetInsertRteFromInsertSelect(Query *query);
 static bool TypeContainsUnsuitableForPushdown(Oid typeId, int32 typmod);
 static bool QueryIntroducesNanNumeric(Node *node, void *context);
+static bool QueryReadsExternalEngineTable(Node *node, void *context);
 
 /* pg_lake_table.enable_insert_select_pushdown setting */
 bool		EnableInsertSelectPushdown = true;
@@ -157,6 +162,15 @@ IsPushdownableInsertSelectQuery(Query *query)
 		ereport(DEBUG4,
 				(errmsg("INSERT..SELECT that can produce a NaN numeric is not "
 						"pushdownable")));
+		return false;
+	}
+
+	/* pgduck_server writes the rows, so it also has to run the SELECT */
+	if (QueryReadsExternalEngineTable((Node *) query, NULL))
+	{
+		ereport(DEBUG4,
+				(errmsg("INSERT..SELECT from a table of an external query "
+						"engine is not pushdownable")));
 		return false;
 	}
 
@@ -292,9 +306,11 @@ TransformPushdownableInsertSelect(Query *query)
 	Oid			insertRelid = GetInsertRelidFromInsertSelect(query);
 	Relation	insertRel = table_open(insertRelid, RowExclusiveLock);
 	TupleDesc	relationTupleDesc = RelationGetDescr(insertRel);
+	DataFileSchema *schema = GetDataFileSchemaForTable(insertRelid);
 
 	List	   *newTargetList = NIL;
 	ListCell   *targetEntryCell = list_head(query->targetList);
+	bool		hasCollision = DataFileSchemaHasCaseCollision(schema);
 
 	for (int columnIndex = 0; columnIndex < relationTupleDesc->natts; columnIndex++)
 	{
@@ -322,6 +338,9 @@ TransformPushdownableInsertSelect(Query *query)
 
 			/* fix resno */
 			targetEntry->resno = columnIndex + 1;
+			targetEntry->resname = DuckDBNameForColumn(schema,
+													   NameStr(column->attname),
+													   hasCollision);
 
 			/* move on to the next item in the INSERT target list */
 			targetEntryCell = lnext(query->targetList, targetEntryCell);
@@ -346,16 +365,12 @@ TransformPushdownableInsertSelect(Query *query)
 												  column->atttypmod,
 												  column->attcollation);
 
-			/*
-			 * column does not have a target list entry, create one.
-			 *
-			 * pstrdup because makeTargetEntry does not copy resname: the name
-			 * outlives the table_close below, and deparse reads it after
-			 * catalog access that can free the relcache entry.
-			 */
+			/* No entry yet, so add NULL; the name copy outlives table_close. */
 			targetEntry = makeTargetEntry((Expr *) nullConst,
 										  columnIndex + 1,
-										  pstrdup(NameStr(column->attname)),
+										  DuckDBNameForColumn(schema,
+															  NameStr(column->attname),
+															  hasCollision),
 										  resjunk);
 			newTargetList = lappend(newTargetList, targetEntry);
 		}
@@ -448,6 +463,31 @@ QueryIntroducesNanNumeric(Node *node, void *context)
 		return true;
 
 	return expression_tree_walker(node, QueryIntroducesNanNumeric, context);
+}
+
+
+/*
+ * QueryReadsExternalEngineTable returns whether the query reads a table of an
+ * external query engine, including in its CTEs and subqueries.
+ */
+static bool
+QueryReadsExternalEngineTable(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, QueryReadsExternalEngineTable,
+								 context, QTW_EXAMINE_RTES_BEFORE);
+
+	if (IsA(node, RangeTblEntry))
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) node;
+
+		return rte->rtekind == RTE_RELATION && IsExternalEngineTable(rte->relid);
+	}
+
+	return expression_tree_walker(node, QueryReadsExternalEngineTable, context);
 }
 
 
@@ -558,6 +598,19 @@ RelationColumnsSuitableForPushdown(Relation relation, CopyDataFormat sourceForma
 {
 	TupleDesc	tableDescriptor = RelationGetDescr(relation);
 
+#if PG_VERSION_NUM >= 170000
+
+	/*
+	 * A CSV or JSON source can hold 'infinity' for an interval, which the
+	 * DuckDB INTERVAL cast rejects.  A clamp table must store NULL instead,
+	 * so it writes through PostgreSQL.  In error mode both paths raise.
+	 */
+	bool		textIntervalsNeedClamp =
+		(sourceFormat == DATA_FORMAT_CSV || sourceFormat == DATA_FORMAT_JSON) &&
+		GetIcebergOutOfRangePolicyForTable(RelationGetRelid(relation)) ==
+		ICEBERG_OOR_CLAMP;
+#endif
+
 	for (int columnIndex = 0; columnIndex < tableDescriptor->natts; columnIndex++)
 	{
 		Form_pg_attribute column = TupleDescAttr(tableDescriptor, columnIndex);
@@ -566,6 +619,17 @@ RelationColumnsSuitableForPushdown(Relation relation, CopyDataFormat sourceForma
 			continue;
 
 		Oid			typeId = column->atttypid;
+
+#if PG_VERSION_NUM >= 170000
+		if (textIntervalsNeedClamp && typeId == INTERVALOID)
+		{
+			ereport(DEBUG4,
+					(errmsg("Interval type is not pushdownable from a text "
+							"source into a clamp table")));
+
+			return false;
+		}
+#endif
 
 		/*
 		 * We only support nested types when the source is Parquet or Iceberg.

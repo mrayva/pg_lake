@@ -45,6 +45,8 @@
 #include "pg_lake/pgduck/cache_worker.h"
 #include "pg_lake/pgduck/client.h"
 #include "pg_lake/pgduck/iceberg_validation.h"
+#include "pg_lake/pgduck/rewrite_left_join.h"
+#include "pg_lake/pgduck/rewrite_or_join.h"
 #include "pg_lake/util/s3_writer_utils.h"
 #include "utils/guc.h"
 #include "utils/varlena.h"
@@ -76,6 +78,26 @@ char	   *PgLakeAllowedAzureHostSuffixes = NULL;
 void
 _PG_init(void)
 {
+	/*
+	 * The FDW validator runs during pg_upgrade restore, so register its GUC
+	 * before the binary-upgrade return.
+	 */
+	DefineCustomStringVariable(
+							   "pg_lake.allowed_azure_host_suffixes",
+							   gettext_noop("Comma-separated list of host suffixes a user-supplied "
+											"Azure URL may name a storage endpoint under"),
+							   gettext_noop("Azure URLs carry the storage endpoint in the host, so "
+											"an unrestricted host is an SSRF vector.  An empty list "
+											"rejects every URL that names a host; the endpoint from "
+											"an Azure secret an administrator created is always "
+											"allowed, while one a catalog vends is held to this list."),
+							   &PgLakeAllowedAzureHostSuffixes,
+							   DEFAULT_ALLOWED_AZURE_HOST_SUFFIXES,
+							   PGC_SUSET,
+							   GUC_LIST_INPUT,
+							   PgLakeAllowedAzureHostSuffixesCheckHook,
+							   NULL, NULL);
+
 	if (IsBinaryUpgrade)
 		return;
 
@@ -98,6 +120,30 @@ _PG_init(void)
 							 &EnableCacheManager,
 							 true,
 							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+							 "pg_lake_engine.enable_left_join_rewrite",
+							 gettext_noop("Folds ON conditions of a LEFT JOIN that only "
+										  "reference the left side into the join key, "
+										  "which the query engine can run as a hash join"),
+							 NULL,
+							 &EnableLeftJoinRewrite,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+							 "pg_lake_engine.enable_or_join_rewrite",
+							 gettext_noop("Rewrites an OR of join conditions into a UNION "
+										  "ALL with one join per condition, which the "
+										  "query engine can run as hash joins"),
+							 NULL,
+							 &EnableOrJoinRewrite,
+							 true,
+							 PGC_USERSET,
 							 0,
 							 NULL, NULL, NULL);
 
@@ -233,21 +279,6 @@ _PG_init(void)
 							   PGC_SUSET,
 							   0,
 							   PgLakeStageLocationCheckHook,
-							   NULL, NULL);
-
-	DefineCustomStringVariable(
-							   "pg_lake.allowed_azure_host_suffixes",
-							   gettext_noop("Comma-separated list of host suffixes a user-supplied "
-											"Azure URL may name a storage endpoint under"),
-							   gettext_noop("Azure URLs carry the storage endpoint in the host, so "
-											"an unrestricted host is an SSRF vector.  An empty list "
-											"rejects every URL that names a host; the endpoint from "
-											"the Azure secret is always allowed."),
-							   &PgLakeAllowedAzureHostSuffixes,
-							   DEFAULT_ALLOWED_AZURE_HOST_SUFFIXES,
-							   PGC_SUSET,
-							   GUC_LIST_INPUT,
-							   PgLakeAllowedAzureHostSuffixesCheckHook,
 							   NULL, NULL);
 
 	if (QueryEngineEnabled)

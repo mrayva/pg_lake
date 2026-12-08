@@ -73,11 +73,21 @@
 /* managed by a GUC, not exposed to the user, mostly to ensure termination, compact at most 100 times */
 int			MaxCompactionsPerVacuum = 100;
 
+/*
+ * The skip list of VacuumCompactDataFiles is a fixed array because it has to
+ * outlive the transactions its rounds commit. At the default
+ * MaxCompactionsPerVacuum the rounds run out before the array does.
+ */
+#define MAX_SKIPPED_COMPACTION_PARTITIONS 100
+
 /* case insensitive */
 #define PG_LAKE_ICEBERG_VACUUM_FLAG "iceberg"
 
-/* managed by a GUC, not exposed to the user, see note in VacuumRemoveInProgressFiles */
-int			MaxFileRemovalsPerVacuum = 100000;
+/*
+ * Managed by a GUC, not exposed to the user, see note in
+ * VacuumRemoveInProgressFiles.
+ */
+int			MaxFileRemovalsPerVacuum = 10000;
 
 /*
  * Set when a file removal loop stopped at MaxFileRemovalsPerVacuum with files
@@ -91,6 +101,7 @@ static bool VacuumStoppedWithFilesQueued = false;
 
 
 PG_FUNCTION_INFO_V1(pg_lake_iceberg_vacuum);
+PG_FUNCTION_INFO_V1(pg_lake_catalog_export_worker);
 
 
 static void VacuumRegisterMissingFieldsForAllTables(MemoryContext outOfTransactionMemoryContext);
@@ -105,8 +116,10 @@ static void VacuumLakeTables(ProcessUtilityParams * utilityParams);
 static List *GetPgLakePartitionIds(Oid relationId);
 static bool ProcessVacuumPgLakeIcebergFlag(VacuumStmt *vacuumStmt);
 static void VacuumCompactDataFiles(Oid relationId, bool isFull, bool isVerbose);
+static void AddCompactionStats(CompactionStats * total, CompactionStats * round);
 static void VacuumCompactMetadata(Oid relationId, bool isVerbose);
-static void VacuumRemoveDeletionQueueRecords(Oid relationId, bool isFull, bool isVerbose);
+static bool VacuumRemoveDeletionQueueRecords(List *relationIdList, bool isFull,
+											 bool isVerbose);
 static void VacuumRemoveInProgressFiles(Oid relationId, bool isFull, bool isVerbose);
 static void VacuumRegisterMissingFields(Oid relationId);
 static void PgLakeIcebergVacuumForRelation(Oid relationId, bool firstLoop);
@@ -115,6 +128,8 @@ static void VacuumTableInSeparateXacts(Oid relationId, bool isFull, bool isVerbo
 									   bool isAutoVacuum);
 static void VacuumDroppedPgLakeIcebergTables(VacuumStmt *vacuumStmt);
 static void VacuumRemoveDroppedTableFiles(void);
+static void VacuumRemoveQueuedFilesForTables(List *relationIdList,
+											 MemoryContext outOfTransactionMemoryContext);
 static char *GetMetadataLocationPrefixForRelationId(Oid relationId);
 static void VacuumConsumeTrackedIcebergMetadataChanges(bool isVerbose);
 
@@ -123,7 +138,7 @@ static void VacuumConsumeTrackedIcebergMetadataChanges(bool isVerbose);
 * pg_lake_iceberg_vacuum is a function that continuously vacuums all iceberg
 * tables on the server. This function powers auto-vacuum for iceberg tables via
 * base worker registered.
-*/
+ */
 Datum
 pg_lake_iceberg_vacuum(PG_FUNCTION_ARGS)
 {
@@ -158,22 +173,7 @@ pg_lake_iceberg_vacuum(PG_FUNCTION_ARGS)
 	}
 	END_TRANSACTION_NO_THROW(WARNING);
 
-	/* set up invalidation callbacks */
-	InitObjectStoreCatalog();
-
-	/*
-	 * 3.4 wrote Azure object store catalogs as append blobs, which the
-	 * current block-blob writer cannot overwrite. Drop one here so the first
-	 * export recreates it.
-	 */
-	START_TRANSACTION();
-	{
-		RemoveLegacyAzureObjectStoreCatalog();
-	}
-	END_TRANSACTION_NO_THROW(WARNING);
-
 	TimestampTz lastVacuumTime = GetCurrentTimestamp();
-	TimestampTz lastCatalogExportTime = GetCurrentTimestamp();
 
 	while (true)
 	{
@@ -221,19 +221,6 @@ pg_lake_iceberg_vacuum(PG_FUNCTION_ARGS)
 			END_TRANSACTION_NO_THROW(WARNING);
 		}
 
-		if (EnableObjectStoreCatalog &&
-			TimestampDifferenceExceeds(lastCatalogExportTime, currentTime, 1000))
-		{
-			/* initiate push at regular cadence */
-			lastCatalogExportTime = GetCurrentTimestamp();
-
-			START_TRANSACTION();
-			{
-				ExportIcebergCatalogIfNeeded();
-			}
-			END_TRANSACTION_NO_THROW(WARNING);
-		}
-
 		MemoryContextReset(outOfTransactionMemoryContext);
 
 		LightSleep(1000);
@@ -243,7 +230,72 @@ pg_lake_iceberg_vacuum(PG_FUNCTION_ARGS)
 
 
 /*
-* ApplyAutovacuumLockTimeout bounds how long any lock wait in this worker can
+ * pg_lake_catalog_export_worker exports the object store catalog independently
+ * of the autovacuum worker. It is registered by the 3.6 upgrade script, but
+ * exits without asking for a restart when the catalog is disabled.
+ * pg_lake_iceberg.enable_object_store_catalog is a postmaster setting, so a
+ * worker that finds it off cannot see it turn on later, and leaving the process
+ * slot free for good is better than waking up to re-read the setting.
+ */
+Datum
+pg_lake_catalog_export_worker(PG_FUNCTION_ARGS)
+{
+	if (!EnableObjectStoreCatalog)
+		PG_RETURN_INT32(0);
+
+	pgstat_report_appname("pg_lake catalog export");
+	set_ps_display(psprintf("(pg_lake catalog export for database %d)",
+							MyDatabaseId));
+
+	InitObjectStoreCatalog();
+
+	/*
+	 * The cleanup can fail when pgduck_server is not up yet, and every export
+	 * fails until it succeeds, so retry it until it does. The prefix can
+	 * change on a config reload, so remember the prefix the cleanup last
+	 * completed for ("" when unset) and run it again when that changes. The
+	 * pointer is set inside PG_TRY, so it must be volatile to keep its value
+	 * after an error.
+	 */
+	char	   *volatile legacyCatalogCleanupPrefix = NULL;
+
+	while (true)
+	{
+		const char *currentPrefix =
+			ObjectStoreCatalogLocationPrefix ? ObjectStoreCatalogLocationPrefix : "";
+
+		if (legacyCatalogCleanupPrefix == NULL ||
+			strcmp(legacyCatalogCleanupPrefix, currentPrefix) != 0)
+		{
+			START_TRANSACTION();
+			{
+				RemoveLegacyAzureObjectStoreCatalog();
+
+				char	   *completedPrefix = MemoryContextStrdup(TopMemoryContext,
+																  currentPrefix);
+
+				if (legacyCatalogCleanupPrefix != NULL)
+					pfree(legacyCatalogCleanupPrefix);
+				legacyCatalogCleanupPrefix = completedPrefix;
+			}
+			END_TRANSACTION_NO_THROW(WARNING);
+		}
+
+		START_TRANSACTION();
+		{
+			ExportIcebergCatalogIfNeeded();
+		}
+		END_TRANSACTION_NO_THROW(WARNING);
+
+		LightSleep(1000);
+	}
+
+	PG_RETURN_INT32(0);
+}
+
+
+/*
+ * ApplyAutovacuumLockTimeout bounds how long any lock wait in this worker can
 * last, by setting lock_timeout from pg_lake_iceberg.autovacuum_lock_timeout.
 *
 * The advisory lock that CompactDataFiles and CompactMetadata take is held for
@@ -320,6 +372,10 @@ PgLakeIcebergVacuumForTables(MemoryContext outOfTransactionMemoryContext,
 		 */
 		CHECK_FOR_INTERRUPTS();
 	}
+
+	/* after the loop, so it also removes what the loop just queued */
+	VacuumRemoveQueuedFilesForTables(vacuumRelationIdList,
+									 outOfTransactionMemoryContext);
 }
 
 
@@ -346,6 +402,9 @@ PgLakeIcebergRemoveFilesForTables(MemoryContext outOfTransactionMemoryContext)
 	/* first, for the same reasons as in PgLakeIcebergVacuumForTables */
 	VacuumRemoveDroppedTableFiles();
 
+	VacuumRemoveQueuedFilesForTables(vacuumRelationIdList,
+									 outOfTransactionMemoryContext);
+
 	foreach_oid(relationId, vacuumRelationIdList)
 	{
 		if (!ActiveSnapshotSet())
@@ -369,7 +428,6 @@ PgLakeIcebergRemoveFilesForTables(MemoryContext outOfTransactionMemoryContext)
 			continue;
 		}
 
-		VacuumRemoveDeletionQueueRecords(relationId, isFull, isVerbose);
 		VacuumRemoveInProgressFiles(relationId, isFull, isVerbose);
 
 		/*
@@ -791,7 +849,8 @@ GetPgLakePartitionIds(Oid relationId)
  * 1. Compact data files (only when isAutoVacuum is false, or when the
  *    autovacuum_compact_data_files table option is true; default true)
  * 2. Expire old snapshots & merge manifests
- * 3. Remove unreferenced files
+ * 3. Remove unreferenced files (autovacuum leaves the deletion queue to
+ *    VacuumRemoveQueuedFilesForTables)
  * 4. For pre-2.1 tables, register fields in field_id_mappings
  *
  * isAutoVacuum identifies whether the caller is the pg_lake autovacuum
@@ -811,7 +870,19 @@ VacuumTableInSeparateXacts(Oid relationId, bool isFull, bool isVerbose,
 		VacuumCompactDataFiles(relationId, isFull, isVerbose);
 
 	VacuumCompactMetadata(relationId, isVerbose);
-	VacuumRemoveDeletionQueueRecords(relationId, isFull, isVerbose);
+
+	/* autovacuum removes the queued files of all its tables at once */
+	if (!isAutoVacuum)
+	{
+		/* PortalContext outlives the commits the drain makes */
+		MemoryContext oldContext = MemoryContextSwitchTo(PortalContext);
+		List	   *relationIdList = list_make1_oid(relationId);
+
+		MemoryContextSwitchTo(oldContext);
+
+		VacuumRemoveDeletionQueueRecords(relationIdList, isFull, isVerbose);
+	}
+
 	VacuumRemoveInProgressFiles(relationId, isFull, isVerbose);
 	VacuumRegisterMissingFields(relationId);
 }
@@ -819,6 +890,12 @@ VacuumTableInSeparateXacts(Oid relationId, bool isFull, bool isVerbose,
 
 /*
  * VacuumCompactDataFiles compacts data files for the given relation.
+ *
+ * A round that fails while compacting a partition leaves that partition out
+ * of the remaining rounds, so partitions that cannot be compacted do not keep
+ * the others from being compacted. A failure before a round picks a
+ * partition, or after it compacted one, would recur in every round, so we
+ * stop.
  */
 static void
 VacuumCompactDataFiles(Oid relationId, bool isFull, bool isVerbose)
@@ -826,6 +903,8 @@ VacuumCompactDataFiles(Oid relationId, bool isFull, bool isVerbose)
 	volatile bool continueCompaction = false;
 	int			compactionCount = 0;
 	CompactionStats runStats = {0};
+	uint64		failedPartitionKeys[MAX_SKIPPED_COMPACTION_PARTITIONS];
+	int			failedPartitionCount = 0;
 
 	/*
 	 * Compact files that are created before VACUUM starts. We do this because
@@ -854,6 +933,20 @@ VacuumCompactDataFiles(Oid relationId, bool isFull, bool isVerbose)
 		MemoryContext savedContext = CurrentMemoryContext;
 
 		/*
+		 * The round counts the files it is about to rewrite before reading
+		 * them, so the counts join the summary only once the round's changes
+		 * are kept.
+		 */
+		CompactionStats roundStats = {0};
+		volatile bool roundSucceeded = false;
+
+		/*
+		 * The round sets the partition it picks from inside PG_TRY, and a
+		 * local would be indeterminate in PG_CATCH after a failure.
+		 */
+		CompactionPartition *roundPartition = palloc0(sizeof(CompactionPartition));
+
+		/*
 		 * We may need to rollback the initial state of the database in case
 		 * of rollback.
 		 */
@@ -867,13 +960,16 @@ VacuumCompactDataFiles(Oid relationId, bool isFull, bool isVerbose)
 
 			/* do compaction */
 			continueCompaction = CompactDataFiles(relationId, compactionStartTime,
-												  isFull, isVerbose, &runStats);
+												  isFull, isVerbose, &roundStats,
+												  failedPartitionKeys, failedPartitionCount,
+												  roundPartition);
 
 			VacuumConsumeTrackedIcebergMetadataChanges(isVerbose);
 
 			INJECTION_POINT_COMPAT("compact-files-after-compact");
 
 			ReleaseCurrentSubTransaction();
+			roundSucceeded = true;
 
 			INJECTION_POINT_COMPAT("compact-files-after-tx");
 		}
@@ -889,15 +985,41 @@ VacuumCompactDataFiles(Oid relationId, bool isFull, bool isVerbose)
 			ResetTrackedIcebergMetadataOperation();
 			ResetRestCatalogRequests();
 
+			/*
+			 * Name the table in the demoted error, unless it was dropped
+			 * meanwhile. GetQualifiedRelationName would raise an error of its
+			 * own in that case.
+			 */
+			char	   *relationName = get_rel_name(relationId);
+			char	   *schemaName = get_namespace_name(get_rel_namespace(relationId));
+
+			if (relationName != NULL && schemaName != NULL)
+			{
+				char	   *compactionContext =
+					psprintf("compacting iceberg table %s",
+							 quote_qualified_identifier(schemaName, relationName));
+
+				edata->context = edata->context != NULL
+					? psprintf("%s\n%s", edata->context, compactionContext)
+					: compactionContext;
+			}
+
 			/* continue unless it was a cancellation */
 			if (edata->sqlerrcode != ERRCODE_QUERY_CANCELED)
 				edata->elevel = WARNING;
 
 			ThrowErrorData(edata);
 
-			continueCompaction = false;
+			if (roundPartition->compacting)
+				failedPartitionKeys[failedPartitionCount++] = roundPartition->key;
+
+			continueCompaction = roundPartition->compacting &&
+				failedPartitionCount < MAX_SKIPPED_COMPACTION_PARTITIONS;
 		}
 		PG_END_TRY();
+
+		if (roundSucceeded)
+			AddCompactionStats(&runStats, &roundStats);
 
 		/* rotate into a new transaction to release locks and save progress */
 		PopActiveSnapshot();
@@ -949,6 +1071,22 @@ VacuumCompactDataFiles(Oid relationId, bool isFull, bool isVerbose)
 						positionDeleteSuffix,
 						tableSize, fileCount, liveRowCount)));
 	}
+}
+
+
+/*
+ * AddCompactionStats adds the counts of one compaction round to the totals.
+ */
+static void
+AddCompactionStats(CompactionStats * total, CompactionStats * round)
+{
+	total->filesRemoved += round->filesRemoved;
+	total->bytesRemoved += round->bytesRemoved;
+	total->rowsRemoved += round->rowsRemoved;
+	total->filesAdded += round->filesAdded;
+	total->bytesAdded += round->bytesAdded;
+	total->rowsAdded += round->rowsAdded;
+	total->positionDeletedRowsResolved += round->positionDeletedRowsResolved;
 }
 
 
@@ -1028,10 +1166,8 @@ VacuumDroppedPgLakeIcebergTables(VacuumStmt *vacuumStmt)
 	DefElem    *verboseOption = GetOption(vacuumStmt->options, "verbose");
 	bool		isVerbose = verboseOption != NULL ? defGetBoolean(verboseOption) : false;
 
-	Oid			relationId = InvalidOid;
-
-	VacuumRemoveDeletionQueueRecords(relationId, isFull, isVerbose);
-	VacuumRemoveInProgressFiles(relationId, isFull, isVerbose);
+	VacuumRemoveDeletionQueueRecords(NIL, isFull, isVerbose);
+	VacuumRemoveInProgressFiles(InvalidOid, isFull, isVerbose);
 }
 
 
@@ -1051,11 +1187,67 @@ VacuumDroppedPgLakeIcebergTables(VacuumStmt *vacuumStmt)
 static void
 VacuumRemoveDroppedTableFiles(void)
 {
-	Oid			relationId = InvalidOid;
 	bool		isFull = false;
 	bool		isVerbose = false;
 
-	VacuumRemoveDeletionQueueRecords(relationId, isFull, isVerbose);
+	VacuumRemoveDeletionQueueRecords(NIL, isFull, isVerbose);
+}
+
+
+/*
+ * VacuumRemoveQueuedFilesForTables removes the queued files of the tables
+ * autovacuum covers. Draining them together lets one object-store request
+ * remove up to FILE_DELETION_BATCH_SIZE files of any of them, where a drain
+ * per table costs at least one request for every table with files queued.
+ *
+ * A failed removal cannot be traced back to a table, so after one each table
+ * is drained on its own, as before, and only the table that fails stops.
+ */
+static void
+VacuumRemoveQueuedFilesForTables(List *relationIdList,
+								 MemoryContext outOfTransactionMemoryContext)
+{
+	bool		isFull = false;
+	bool		isVerbose = false;
+	List	   *drainRelationIdList = NIL;
+
+	if (!ActiveSnapshotSet())
+		PushActiveSnapshot(GetTransactionSnapshot());
+
+	MemoryContext oldContext = MemoryContextSwitchTo(outOfTransactionMemoryContext);
+
+	foreach_oid(relationId, relationIdList)
+	{
+		/* a table dropped since is left to VacuumRemoveDroppedTableFiles */
+		if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relationId)))
+			continue;
+
+		/* read-only tables do not own the files they read */
+		if (IsReadOnlyIcebergTable(relationId))
+			continue;
+
+		drainRelationIdList = lappend_oid(drainRelationIdList, relationId);
+	}
+
+	MemoryContextSwitchTo(oldContext);
+
+	if (drainRelationIdList == NIL)
+		return;
+
+	if (!VacuumRemoveDeletionQueueRecords(drainRelationIdList, isFull, isVerbose))
+		return;
+
+	foreach_oid(relationId, drainRelationIdList)
+	{
+		oldContext = MemoryContextSwitchTo(outOfTransactionMemoryContext);
+		List	   *tableRelationIdList = list_make1_oid(relationId);
+
+		MemoryContextSwitchTo(oldContext);
+
+		VacuumRemoveDeletionQueueRecords(tableRelationIdList, isFull, isVerbose);
+
+		CHECK_FOR_INTERRUPTS();
+	}
 }
 
 
@@ -1064,9 +1256,14 @@ VacuumRemoveDroppedTableFiles(void)
 * or until there are no more files to remove.
 *
 * When isFull is true, we remove all cleanup records.
+*
+* The queued files of all tables in relationIdList are removed together, and
+* NIL means the tables that were dropped. The list is read on every pass, so
+* it has to outlive the transactions this commits. Returns whether a pass
+* failed to remove a file or raised an error.
 */
-static void
-VacuumRemoveDeletionQueueRecords(Oid relationId, bool isFull, bool isVerbose)
+static bool
+VacuumRemoveDeletionQueueRecords(List *relationIdList, bool isFull, bool isVerbose)
 {
 	/*
 	 * Files this VACUUM removed, and what it has spent of its per-vacuum
@@ -1077,6 +1274,7 @@ VacuumRemoveDeletionQueueRecords(Oid relationId, bool isFull, bool isVerbose)
 	 */
 	volatile int totalFilesRemoved = 0;
 	volatile int budgetSpent = 0;
+	volatile bool removalFailed = false;
 
 	volatile bool hasRemainingFiles = true;
 	MemoryContext savedContext = CurrentMemoryContext;
@@ -1108,7 +1306,7 @@ VacuumRemoveDeletionQueueRecords(Oid relationId, bool isFull, bool isVerbose)
 			int			remainingBudget = MaxFileRemovalsPerVacuum - budgetSpent;
 
 			/* do cleanup */
-			deletionQueueRecords = GetDeletionQueueRecords(relationId, isFull,
+			deletionQueueRecords = GetDeletionQueueRecords(relationIdList, isFull,
 														   remainingBudget);
 
 			int			filesRemoved = 0;
@@ -1133,6 +1331,10 @@ VacuumRemoveDeletionQueueRecords(Oid relationId, bool isFull, bool isVerbose)
 
 			hasRemainingFiles = madeProgress;
 
+			/* rows were claimed, so no progress means a removal failed */
+			if (deletionQueueRecords != NIL && !madeProgress)
+				removalFailed = true;
+
 			VacuumConsumeTrackedIcebergMetadataChanges(isVerbose);
 
 			ReleaseCurrentSubTransaction();
@@ -1157,6 +1359,7 @@ VacuumRemoveDeletionQueueRecords(Oid relationId, bool isFull, bool isVerbose)
 
 			/* do not continue in case of failure */
 			hasRemainingFiles = false;
+			removalFailed = true;
 		}
 		PG_END_TRY();
 
@@ -1176,15 +1379,22 @@ VacuumRemoveDeletionQueueRecords(Oid relationId, bool isFull, bool isVerbose)
 
 	if (totalFilesRemoved > 0)
 	{
-		if (relationId != InvalidOid)
-			ereport(LOG,
-					(errmsg("pg_lake: expired %d files from iceberg table %s",
-							totalFilesRemoved, GetQualifiedRelationName(relationId))));
-		else
+		if (relationIdList == NIL)
 			ereport(LOG,
 					(errmsg("pg_lake: expired %d files from dropped iceberg tables",
 							totalFilesRemoved)));
+		else if (list_length(relationIdList) == 1)
+			ereport(LOG,
+					(errmsg("pg_lake: expired %d files from iceberg table %s",
+							totalFilesRemoved,
+							GetQualifiedRelationName(linitial_oid(relationIdList)))));
+		else
+			ereport(LOG,
+					(errmsg("pg_lake: expired %d files from iceberg tables",
+							totalFilesRemoved)));
 	}
+
+	return removalFailed;
 }
 
 /*
@@ -1201,9 +1411,8 @@ VacuumRemoveInProgressFiles(Oid relationId, bool isFull, bool isVerbose)
 		return;
 	}
 
-	int			totalFilesRemoved = 0;
+	volatile int totalFilesRemoved = 0;
 
-	List	   *removedFiles = NIL;
 	volatile bool hasRemainingFiles = true;
 	MemoryContext savedContext = CurrentMemoryContext;
 
@@ -1222,9 +1431,44 @@ VacuumRemoveInProgressFiles(Oid relationId, bool isFull, bool isVerbose)
 		{
 			INJECTION_POINT_COMPAT("in-progress-files");
 
-			char	   *locationPrefix = GetMetadataLocationPrefixForRelationId(relationId);
+			/*
+			 * Each pass commits, so the table can be dropped before the next
+			 * one, which then has no location to look up.  Locking it first
+			 * lets the check see a drop that has committed, and holds off one
+			 * for the rest of the pass.  What a dropped table left is for
+			 * VacuumDroppedPgLakeIcebergTables.
+			 */
+			if (relationId != InvalidOid)
+				LockRelationOid(relationId, AccessShareLock);
 
-			hasRemainingFiles = RemoveInProgressFiles(locationPrefix, isFull, isVerbose, &removedFiles);
+			if (relationId != InvalidOid && !IsPgLakeIcebergForeignTableById(relationId))
+				hasRemainingFiles = false;
+			else
+			{
+				char	   *locationPrefix = GetMetadataLocationPrefixForRelationId(relationId);
+
+				/*
+				 * The paths live in the transaction this iteration commits
+				 * below, so they are counted here rather than carried out of
+				 * the pass that produced them.
+				 */
+				List	   *removedFiles = NIL;
+
+				hasRemainingFiles = RemoveInProgressFiles(locationPrefix, isFull,
+														  isVerbose, &removedFiles);
+
+				/*
+				 * Removals are what the budget is charged and what the
+				 * summary below reports: a path whose removal failed is
+				 * handed to the deletion queue, which is not a file this
+				 * vacuum got rid of. A pass that failed reports no remaining
+				 * files, so the loop ends there rather than carrying on
+				 * through the paths behind the failure, and a pass that threw
+				 * reports nothing at all, its removals having gone back with
+				 * the subtransaction.
+				 */
+				totalFilesRemoved += list_length(removedFiles);
+			}
 
 			VacuumConsumeTrackedIcebergMetadataChanges(isVerbose);
 
@@ -1253,16 +1497,6 @@ VacuumRemoveInProgressFiles(Oid relationId, bool isFull, bool isVerbose)
 		}
 		PG_END_TRY();
 
-		/*
-		 * Rows claimed, unlike the deletion queue loop, which charges rows
-		 * removed. Safe here because RemoveInProgressFiles drops the catalog
-		 * row whatever the remote outcome, so a claimed row is gone from the
-		 * queue either way: an in-progress path cannot fail forever, cannot
-		 * be re-claimed by the next pass, and so cannot spend a budget
-		 * without making progress.
-		 */
-		totalFilesRemoved += list_length(removedFiles);
-
 		/* rotate into a new transaction to release locks and save progress */
 		PopActiveSnapshot();
 		CommitTransactionCommand();
@@ -1277,7 +1511,8 @@ VacuumRemoveInProgressFiles(Oid relationId, bool isFull, bool isVerbose)
 
 	if (totalFilesRemoved > 0)
 	{
-		if (relationId != InvalidOid)
+		/* the table may have been dropped since the last pass */
+		if (relationId != InvalidOid && IsPgLakeIcebergForeignTableById(relationId))
 			ereport(LOG,
 					(errmsg("pg_lake: cleaned up %d orphaned files from iceberg table %s",
 							totalFilesRemoved, GetQualifiedRelationName(relationId))));
@@ -1403,7 +1638,8 @@ GetMetadataLocationPrefixForRelationId(Oid relationId)
 	else
 	{
 		char	   *metadataLocation = GetIcebergMetadataLocation(relationId, false);
-		IcebergTableMetadata *metadata = ReadIcebergTableMetadata(metadataLocation);
+		IcebergTableMetadata *metadata =
+			ReadIcebergTableMetadataForRelation(relationId, metadataLocation);
 
 		/* cast (const char *) to (char *) */
 		return (char *) metadata->location;

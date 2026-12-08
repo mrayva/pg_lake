@@ -46,6 +46,16 @@ PG_MAJOR_VERSION := $(shell $(PG_CONFIG) --version | cut -f2 -d' ' | cut -f 1 -d
 # Detect operating system
 UNAME_S := $(shell uname -s)
 
+# Number of cores for building dependencies (e.g. DuckDB)
+ifeq ($(UNAME_S),Linux)
+  NCORES ?= $(shell nproc 2>/dev/null || echo 4)
+else ifeq ($(UNAME_S),Darwin)
+  NCORES ?= $(shell sysctl -n hw.ncpu 2>/dev/null || echo 4)
+else
+  NCORES ?= 4
+endif
+export NCORES
+
 # List of targets for indent checks
 INDENT_TARGETS = pgduck_server $(EXTENSION_TARGETS)
 
@@ -74,8 +84,13 @@ endif
 
 typedefs: $(TYPEDEFS)
 
+# The buildfarm is sometimes unreachable for a few minutes, so retry, and
+# download to a temporary name so a failed attempt does not leave a file that
+# make would take as up to date.
 $(TYPEDEFS):
-	curl -o $(TYPEDEFS) https://buildfarm.postgresql.org/cgi-bin/typedefs.pl?branch=REL_$(PGINDENT_PG_VERSION)_STABLE
+	curl --fail --silent --show-error --connect-timeout 30 --retry 5 \
+		-o $(TYPEDEFS).tmp https://buildfarm.postgresql.org/cgi-bin/typedefs.pl?branch=REL_$(PGINDENT_PG_VERSION)_STABLE
+	mv $(TYPEDEFS).tmp $(TYPEDEFS)
 
 check-indent: typedefs
 	pgindent --typedefs=$(TYPEDEFS) --check --diff $(INDENT_TARGETS)
@@ -191,7 +206,24 @@ installcheck-pg_extension_updater:
 	# no tests yet
 
 check-duckdb_pglake:
-	# noop
+	# test jobs check out the repo without submodules
+	git submodule update --init --depth 1 duckdb_pglake/duckdb
+	git -C duckdb_pglake/duckdb checkout -f .
+	rm -f duckdb_pglake/duckdb/test/common/test_brotli_invalid_block_switch.cpp
+	git -C duckdb_pglake/duckdb apply --ignore-whitespace ../patches/duckdb/brotli-1.1.1-block-switch-cve.patch
+	@set -e; test_runner=$$(mktemp /tmp/duckdb-pglake-brotli-test.XXXXXX); \
+	trap 'rm -f "$$test_runner"; git -C duckdb_pglake/duckdb checkout -f .; rm -f duckdb_pglake/duckdb/test/common/test_brotli_invalid_block_switch.cpp' EXIT; \
+	$(CXX) -O2 -std=c++14 \
+		-I duckdb_pglake/duckdb/third_party/catch \
+		-I duckdb_pglake/duckdb/third_party/brotli/include \
+		-I duckdb_pglake/duckdb/third_party/brotli/common \
+		-I duckdb_pglake/duckdb/third_party/brotli/dec \
+		-o $$test_runner \
+		duckdb_pglake/test/brotli_test_main.cpp \
+		duckdb_pglake/duckdb/test/common/test_brotli_invalid_block_switch.cpp \
+		duckdb_pglake/duckdb/third_party/brotli/common/*.cpp \
+		duckdb_pglake/duckdb/third_party/brotli/dec/*.cpp; \
+	$$test_runner '[brotli]' --reporter compact
 
 
 # other avro stuff managed here
@@ -266,7 +298,15 @@ REST_INSTALL_FILE := $(PG_BINDIR)/polaris-admin.jar
 $(REST_INSTALL_FILE): rest_submodule
 	$(MAKE) -C test_common/rest_catalog install
 
-install-rest_catalog: $(REST_INSTALL_FILE)
+LAKEKEEPER_INSTALL_FILE := $(PG_BINDIR)/lakekeeper
+
+# Reinstall when the pinned version changes.
+$(LAKEKEEPER_INSTALL_FILE): test_common/rest_catalog/lakekeeper.mk
+	$(MAKE) -C test_common/rest_catalog install-lakekeeper
+
+install-lakekeeper: $(LAKEKEEPER_INSTALL_FILE)
+
+install-rest_catalog: $(REST_INSTALL_FILE) $(LAKEKEEPER_INSTALL_FILE)
 
 rest_submodule:
 	git submodule init test_common/rest_catalog/polaris

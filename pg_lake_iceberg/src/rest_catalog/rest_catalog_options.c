@@ -112,6 +112,9 @@ static const IcebergCatalogOptionDesc iceberg_catalog_option_descs[] = {
 	{"catalog_name", CATALOG_OPT_STRING, offsetof(RestCatalogOptions, catalogName),
 		CATALOG_OPT_NONEMPTY,
 	CATALOG_OPT_CTX_SERVER},
+	{"warehouse", CATALOG_OPT_STRING, offsetof(RestCatalogOptions, warehouse),
+		CATALOG_OPT_NONEMPTY,
+	CATALOG_OPT_CTX_SERVER},
 	{"client_id", CATALOG_OPT_STRING, offsetof(RestCatalogOptions, clientId),
 		CATALOG_OPT_NONEMPTY,
 	CATALOG_OPT_CTX_USER_MAPPING},
@@ -188,11 +191,12 @@ ValidateCatalogOptionValue(const IcebergCatalogOptionDesc * desc, DefElem *def)
 
 				if (pg_strcasecmp(authType, "default") != 0 &&
 					pg_strcasecmp(authType, "oauth2") != 0 &&
-					pg_strcasecmp(authType, "horizon") != 0)
+					pg_strcasecmp(authType, "horizon") != 0 &&
+					pg_strcasecmp(authType, "none") != 0)
 					ereport(ERROR,
 							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 							 errmsg("invalid rest_auth_type option: \"%s\"", authType),
-							 errhint("Valid values are \"default\", \"oauth2\", and \"horizon\".")));
+							 errhint("Valid values are \"default\", \"oauth2\", \"horizon\", and \"none\".")));
 				return;
 			}
 		case CATALOG_OPT_BOOL:
@@ -241,11 +245,16 @@ ApplyCatalogOptionValue(RestCatalogOptions * opts,
 		case CATALOG_OPT_AUTH_TYPE:
 			{
 				char	   *authType = defGetString(def);
+				int			resolvedAuthType;
 
-				*(int *) ((char *) opts + desc->offset) =
-					(pg_strcasecmp(authType, "horizon") == 0)
-					? REST_CATALOG_AUTH_TYPE_HORIZON
-					: REST_CATALOG_AUTH_TYPE_OAUTH2;
+				if (pg_strcasecmp(authType, "horizon") == 0)
+					resolvedAuthType = REST_CATALOG_AUTH_TYPE_HORIZON;
+				else if (pg_strcasecmp(authType, "none") == 0)
+					resolvedAuthType = REST_CATALOG_AUTH_TYPE_NONE;
+				else
+					resolvedAuthType = REST_CATALOG_AUTH_TYPE_OAUTH2;
+
+				*(int *) ((char *) opts + desc->offset) = resolvedAuthType;
 				break;
 			}
 		case CATALOG_OPT_LOCATION_PREFIX:
@@ -268,7 +277,7 @@ ApplyCatalogOptionValue(RestCatalogOptions * opts,
  *   - ForeignServerRelationId:  CREATE SERVER / ALTER SERVER OPTIONS.
  *     Anything non-credential: rest_endpoint, rest_auth_type,
  *     oauth_endpoint, scope, enable_vended_credentials, location_prefix,
- *     catalog_name.
+ *     catalog_name, warehouse.
  *
  *   - UserMappingRelationId:    CREATE USER MAPPING / ALTER USER MAPPING
  *     OPTIONS.  Per-user credentials: client_id, client_secret, and

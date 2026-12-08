@@ -44,15 +44,21 @@
 #include "common/hashfn.h"
 #include "foreign/foreign.h"
 #include "lib/stringinfo.h"
+#include "nodes/miscnodes.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/timestamp.h"
 
+#include "pg_lake/copy/copy_format.h"
+#include "pg_lake/iceberg/catalog_log.h"
+#include "pg_lake/iceberg/catalog_stats.h"
 #include "pg_lake/iceberg/api/table_schema.h"
 #include "pg_lake/iceberg/metadata_spec.h"
 #include "pg_lake/json/json_utils.h"
 #include "pg_lake/parsetree/options.h"
+#include "pg_lake/permissions/roles.h"
 #include "pg_lake/rest_catalog/rest_catalog.h"
 #include "pg_lake/storage/storage_credentials.h"
 #include "pg_lake/util/catalog_type.h"
@@ -60,8 +66,13 @@
 #include "pg_lake/util/url_encode.h"
 
 
-static void CreateNamespaceOnRestCatalog(RestCatalogOptions * opts, const char *catalogName, const char *namespaceName);
+static char *CreateNamespaceOnRestCatalog(RestCatalogOptions * opts, const char *catalogName, const char *namespaceName);
 static bool RestCatalogExists(RestCatalogOptions * opts, const char *catalogName);
+static bool RestNamespaceExists(RestCatalogOptions * opts, const char *catalogName, const char *namespaceName);
+static char *UppercaseIdentifierCandidate(const char *name);
+static bool TryLoadTableFromRestCatalog(RestCatalogOptions * opts, const char *restCatalogName,
+										const char *namespaceName, const char *relationName,
+										bool missingOk, RestCatalogLoadTableResult * result);
 static char *AppendIcebergPartitionSpecForRestCatalog(List *partitionSpecs);
 
 
@@ -78,7 +89,9 @@ static char *AppendIcebergPartitionSpecForRestCatalog(List *partitionSpecs);
  * collision is a miss rather than the wrong table's credentials.
  *
  * Entries expire based on the REST catalog's credential TTL.  The cache
- * is invalidated on ALTER/DROP SERVER alongside the token cache.
+ * is invalidated on ALTER/DROP SERVER alongside the token cache, and a
+ * table's entry is evicted as soon as a loadTable for it comes back
+ * without credentials.
  */
 typedef struct VendedCredentialsCacheKey
 {
@@ -99,6 +112,14 @@ static HTAB *VendedCredsCache = NULL;
 static MemoryContext VendedCredsCacheCtx = NULL;
 
 /*
+ * The problems with what catalogs vend that this backend has warned
+ * about, each named by a key its FirstVendedReport caller built.  Kept
+ * in the cache's context, so ALTER or DROP SERVER, which may be what
+ * fixes one, lets it be reported afresh.
+ */
+static List *ReportedVendedProblems = NIL;
+
+/*
  * Conservative TTL for vended credentials when the REST catalog does
  * not provide an explicit expiry.  AWS STS temporary credentials
  * typically last 1 hour; we default to 55 minutes to refresh early.
@@ -106,7 +127,12 @@ static MemoryContext VendedCredsCacheCtx = NULL;
 #define VENDED_CREDS_DEFAULT_TTL_SECS 3300
 
 static List *ExtractVendedCredentials(Jsonb *response,
-									  RestCatalogOptions * opts);
+									  RestCatalogOptions * opts,
+									  const char *restCatalogName,
+									  const char *namespaceName,
+									  const char *relationName);
+static char *TableRootFromLoadTableResponse(Jsonb *response);
+static bool FirstVendedReport(const char *reportKey);
 static void InitVendedCredsCacheIfNeeded(void);
 static void FreeCachedVendedCredentials(VendedCredentials * creds);
 static void FreeCachedVendedCredentialsList(List *credentials);
@@ -120,6 +146,12 @@ static List *LookupVendedCredentialsInCache(Oid serverOid,
 											const char *restCatalogName,
 											const char *namespaceName,
 											const char *tableName);
+static void ForgetVendedCredentialsInCache(Oid serverOid,
+										   Oid userMappingOid,
+										   const char *restCatalogName,
+										   const char *namespaceName,
+										   const char *tableName);
+static void RemoveVendedCredentialsCacheEntry(VendedCredentialsCacheEntry * entry);
 static char *BuildVendedCredentialsIdentity(const char *restCatalogName,
 											const char *namespaceName,
 											const char *tableName);
@@ -133,13 +165,15 @@ static VendedCredentialsCacheKey BuildVendedCredentialsCacheKey(Oid serverOid,
 * in the rest catalog. On any failure, an error is raised. If the table exists,
 * an error is raised as well.
 *
-* As per REST catalog spec, we need to provide an empty schema when creating
-* a table. The schema will be updated when we make this table visible/committed.
-* The main reason for staging early is to be able to get the vended credentials
-* for writable tables.
+* Field-ID mappings must exist before staging. requestedLocation, when not
+* NULL, is sent as the table location; the catalog may honor it (Polaris,
+* Lakekeeper), replace it with its own (Nessie) or reject it. The returned
+* location and UUID are what the table uses. Credentials are cached before
+* any CTAS data is written.
 */
-void
-StartStageRestCatalogIcebergTableCreate(Oid relationId)
+RestCatalogStagedTable
+StartStageRestCatalogIcebergTableCreate(Oid relationId, DataFileSchema * dataFileSchema,
+										const char *requestedLocation)
 {
 	const char *relationName = GetRestCatalogTableName(relationId);
 
@@ -148,21 +182,20 @@ StartStageRestCatalogIcebergTableCreate(Oid relationId)
 	appendStringInfoChar(body, '{');	/* start body */
 	appendJsonString(body, "name", relationName);
 
+	if (requestedLocation != NULL)
+	{
+		appendStringInfoString(body, ", ");
+		appendJsonString(body, "location", requestedLocation);
+	}
+
 	appendStringInfoString(body, ", ");
-	appendJsonKey(body, "schema");
+	int			lastColumnId = 0;
+	IcebergTableSchema *schema =
+		RebuildIcebergSchemaFromDataFileSchema(relationId, dataFileSchema, &lastColumnId);
 
-	appendStringInfoChar(body, '{');	/* start schema object */
-
-	appendJsonString(body, "type", "struct");
-	appendStringInfoString(body, ", ");
-	appendJsonKey(body, "fields");
-	appendStringInfoString(body, "[]"); /* empty fields array, we don't know
-										 * the schema yet */
-
-	appendStringInfoChar(body, '}');	/* close schema object */
-	appendStringInfoString(body, ", ");
-
-	appendJsonString(body, "stage-create", "true");
+	AppendIcebergTableSchemaForRestCatalog(body, schema, 1);
+	/* pg_lake's metadata-file reader currently expects uncompressed JSON. */
+	appendStringInfoString(body, ",\"stage-create\":true,\"properties\":{\"format-version\":\"2\",\"write.metadata.compression-codec\":\"none\"}");
 
 	appendStringInfoChar(body, '}');	/* close body */
 
@@ -173,7 +206,7 @@ StartStageRestCatalogIcebergTableCreate(Oid relationId)
 
 	char	   *postUrl =
 		psprintf(REST_CATALOG_TABLES, opts->baseUri,
-				 URLEncodePath(catalogName), URLEncodePath(namespaceName));
+				 URLEncodePrefix(catalogName), URLEncodePath(namespaceName));
 	List	   *headers = PostHeadersWithAuth(opts);
 
 	if (opts->enableVendedCredentials)
@@ -183,17 +216,33 @@ StartStageRestCatalogIcebergTableCreate(Oid relationId)
 		headers = lappend(headers, vendedCreds);
 	}
 
-	HttpResult	httpResult = SendRequestToRestCatalog(opts, HTTP_POST, postUrl, body->data,
+	HttpResult	httpResult = SendRequestToRestCatalog(opts, REST_CATALOG_OP_CREATE_TABLE, HTTP_POST, postUrl, body->data,
 													  headers);
 
 	if (httpResult.status != 200)
 	{
-		ReportHTTPError(httpResult, ERROR);
+		ReportHTTPError(httpResult, ERROR, REST_CATALOG_OP_CREATE_TABLE,
+						catalogName, namespaceName, relationName);
 	}
+
+	RestCatalogStagedTable staged = {0};
+
+	staged.uuid = JsonbGetOptionalStringByPath(httpResult.body, 2, "metadata", "table-uuid");
+	staged.location = JsonbGetOptionalStringByPath(httpResult.body, 2, "metadata", "location");
+	if (staged.uuid == NULL || staged.uuid[0] == '\0' ||
+		staged.location == NULL || staged.location[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+				 errmsg("REST stage-create response must include a table UUID and location")));
+	/* Validate before saving the UUID for the post-commit create request. */
+	(void) DirectFunctionCall1(uuid_in, CStringGetDatum(staged.uuid));
+
+	ValidateStorageURL(staged.location);
+	ErrorIfURLLeavesObjectStorage(staged.location, NULL);
 
 	/*
 	 * If the stage-create response includes vended credentials, cache them
-	 * for subsequent writes to this table's S3 prefix.
+	 * for subsequent writes to this table's storage prefix.
 	 */
 	if (opts->enableVendedCredentials && httpResult.body != NULL &&
 		*httpResult.body != '\0')
@@ -201,12 +250,14 @@ StartStageRestCatalogIcebergTableCreate(Oid relationId)
 		Datum		bodyDatum = DirectFunctionCall1(jsonb_in,
 													CStringGetDatum(httpResult.body));
 		List	   *credentials =
-			ExtractVendedCredentials(DatumGetJsonbP(bodyDatum), opts);
+			ExtractVendedCredentials(DatumGetJsonbP(bodyDatum), opts,
+									 catalogName, namespaceName, relationName);
 
 		StoreVendedCredentialsInCache(credentials, opts->userMappingOid,
 									  catalogName, namespaceName,
 									  relationName);
 	}
+	return staged;
 }
 
 
@@ -216,7 +267,7 @@ StartStageRestCatalogIcebergTableCreate(Oid relationId)
 * catalog.
 */
 char *
-FinishStageRestCatalogIcebergTableCreateRestRequest(Oid relationId, DataFileSchema * dataFileSchema, List *partitionSpecs)
+FinishStageRestCatalogIcebergTableCreateRestRequest(Oid relationId, DataFileSchema * dataFileSchema, List *partitionSpecs, const char *stagedUuid)
 {
 	StringInfo	body = makeStringInfo();
 
@@ -237,6 +288,16 @@ FinishStageRestCatalogIcebergTableCreateRestRequest(Oid relationId, DataFileSche
 	appendStringInfoChar(body, '[');	/* start updates array */
 	appendStringInfoChar(body, '{');	/* start updates element */
 
+	if (stagedUuid == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("no staged REST catalog table UUID for relation %u", relationId)));
+	appendJsonString(body, "action", "assign-uuid");
+	appendStringInfoChar(body, ',');
+	appendJsonString(body, "uuid", stagedUuid);
+	appendStringInfoString(body, "},{\"action\":\"upgrade-format-version\",\"format-version\":2},{");
+	appendStringInfoString(body, "\"action\":\"set-properties\",\"updates\":{\"write.metadata.compression-codec\":\"none\"}},{");
+
 	appendJsonString(body, "action", "add-schema");
 
 	appendStringInfoChar(body, ',');
@@ -248,6 +309,14 @@ FinishStageRestCatalogIcebergTableCreateRestRequest(Oid relationId, DataFileSche
 
 	AppendIcebergTableSchemaForRestCatalog(body, newSchema, schemaCount);
 	appendStringInfoChar(body, '}');	/* close updates element */
+
+	/*
+	 * Make the schema just added current. A catalog that keeps the staged
+	 * metadata (Lakekeeper) has already renumbered the staged schema's field
+	 * IDs; without this, that copy stays current and nested field IDs no
+	 * longer match the data files pg_lake writes.
+	 */
+	appendStringInfoString(body, ",{\"action\":\"set-current-schema\",\"schema-id\":-1}");
 
 	appendStringInfoChar(body, ',');
 	appendStringInfoChar(body, '{');	/* start add-sort-order */
@@ -273,15 +342,11 @@ FinishStageRestCatalogIcebergTableCreateRestRequest(Oid relationId, DataFileSche
 	appendJsonString(body, "action", "set-location");
 	appendStringInfoChar(body, ',');
 
-	/* construct location */
-	StringInfo	location = makeStringInfo();
-	const char *catalogName = GetRestCatalogName(relationId);
-	const char *namespaceName = GetRestCatalogNamespace(relationId);
-	const char *relationName = GetRestCatalogTableName(relationId);
-	RestCatalogOptions *opts = GetRestCatalogOptionsForRelation(relationId);
+	ForeignTable *table = GetForeignTable(relationId);
+	const char *location = GetStringOption(table->options, "location", false);
 
-	appendStringInfo(location, "%s/%s/%s/%s/%d", opts->locationPrefix, catalogName, namespaceName, relationName, relationId);
-	appendJsonString(body, "location", location->data);
+	Assert(location != NULL);
+	appendJsonString(body, "location", location);
 	appendStringInfoChar(body, '}');	/* end set-location */
 
 	/* add partition spec */
@@ -330,9 +395,9 @@ RestCatalogExists(RestCatalogOptions * opts, const char *catalogName)
 {
 	char	   *catalogUrl =
 		psprintf(REST_CATALOG_NAMESPACE, opts->baseUri,
-				 URLEncodePath(catalogName));
+				 URLEncodePrefix(catalogName));
 	HttpResult	catalogResult =
-		SendRequestToRestCatalog(opts, HTTP_GET, catalogUrl, NULL,
+		SendRequestToRestCatalog(opts, REST_CATALOG_OP_LIST_NAMESPACES, HTTP_GET, catalogUrl, NULL,
 								 GetHeadersWithAuth(opts));
 
 	if (catalogResult.status == 200)
@@ -340,7 +405,8 @@ RestCatalogExists(RestCatalogOptions * opts, const char *catalogName)
 	else if (catalogResult.status == 404)
 		return false;
 
-	ReportHTTPError(catalogResult, ERROR);
+	ReportHTTPError(catalogResult, ERROR, REST_CATALOG_OP_LIST_NAMESPACES,
+					catalogName, NULL, NULL);
 	return false;
 }
 
@@ -351,8 +417,11 @@ RestCatalogExists(RestCatalogOptions * opts, const char *catalogName)
 * an error is raised. This  is used to ensure that the same
 * namespace is not registered multiple times as we define
 * allowed locations as part of the namespace.
+*
+* Returns the namespace's "location" property when the catalog reports one,
+* else NULL.
 */
-void
+char *
 RegisterNamespaceToRestCatalog(RestCatalogOptions * opts, const char *catalogName, const char *namespaceName)
 {
 	/*
@@ -361,9 +430,9 @@ RegisterNamespaceToRestCatalog(RestCatalogOptions * opts, const char *catalogNam
 	 */
 	char	   *getUrl =
 		psprintf(REST_CATALOG_NAMESPACE_NAME,
-				 opts->baseUri, URLEncodePath(catalogName),
+				 opts->baseUri, URLEncodePrefix(catalogName),
 				 URLEncodePath(namespaceName));
-	HttpResult	httpResult = SendRequestToRestCatalog(opts, HTTP_GET, getUrl, NULL,
+	HttpResult	httpResult = SendRequestToRestCatalog(opts, REST_CATALOG_OP_GET_NAMESPACE, HTTP_GET, getUrl, NULL,
 													  GetHeadersWithAuth(opts));
 
 	switch (httpResult.status)
@@ -374,7 +443,8 @@ RegisterNamespaceToRestCatalog(RestCatalogOptions * opts, const char *catalogNam
 				/*
 				 * For debugging purposes
 				 */
-				ReportHTTPError(httpResult, DEBUG2);
+				ReportHTTPError(httpResult, DEBUG2, REST_CATALOG_OP_GET_NAMESPACE,
+								catalogName, namespaceName, NULL);
 
 				/*
 				 * A 404 could mean the namespace doesn't exist, or the
@@ -394,8 +464,7 @@ RegisterNamespaceToRestCatalog(RestCatalogOptions * opts, const char *catalogNam
 				/*
 				 * Does not exists, we'll create it.
 				 */
-				CreateNamespaceOnRestCatalog(opts, catalogName, namespaceName);
-				break;
+				return CreateNamespaceOnRestCatalog(opts, catalogName, namespaceName);
 			}
 
 			/* namespace already exists */
@@ -433,7 +502,7 @@ RegisterNamespaceToRestCatalog(RestCatalogOptions * opts, const char *catalogNam
 					}
 				}
 
-				break;
+				return serverAllowedLocation;
 			}
 
 		default:
@@ -444,65 +513,137 @@ RegisterNamespaceToRestCatalog(RestCatalogOptions * opts, const char *catalogNam
 				 * Credentials timed out 503 - Slowdown 5XX - Internal Server
 				 * Error
 				 */
-				ReportHTTPError(httpResult, ERROR);
+				ReportHTTPError(httpResult, ERROR, REST_CATALOG_OP_GET_NAMESPACE,
+								catalogName, namespaceName, NULL);
 
 				break;
 			}
 
 	}
+	return NULL;
 }
 
 
 /*
-* ErrorIfRestNamespaceDoesNotExist checks if the namespace exists in the Rest Catalog.
-* If it does not exist, an error is raised. This is used to ensure that the
-* namespace exists when creating a table in the given namespace.
-*/
-void
-ErrorIfRestNamespaceDoesNotExist(RestCatalogOptions * opts, const char *catalogName, const char *namespaceName)
+ * RestNamespaceExists checks whether the namespace exists in the given
+ * catalog of the REST catalog server.
+ */
+static bool
+RestNamespaceExists(RestCatalogOptions * opts, const char *catalogName, const char *namespaceName)
 {
-	/*
-	 * First, we need to check if the namespace already exists in Rest Catalog
-	 * via a GET request.
-	 */
 	char	   *getUrl =
 		psprintf(REST_CATALOG_NAMESPACE_NAME,
-				 opts->baseUri, URLEncodePath(catalogName),
+				 opts->baseUri, URLEncodePrefix(catalogName),
 				 URLEncodePath(namespaceName));
-	HttpResult	httpResult = SendRequestToRestCatalog(opts, HTTP_GET, getUrl, NULL,
+	HttpResult	httpResult = SendRequestToRestCatalog(opts, REST_CATALOG_OP_GET_NAMESPACE, HTTP_GET, getUrl, NULL,
 													  GetHeadersWithAuth(opts));
 
-	/* namespace not found */
-	if (httpResult.status == 404)
+	if (httpResult.status == 200)
+		return true;
+	else if (httpResult.status == 404)
+		return false;
+
+	ReportHTTPError(httpResult, ERROR, REST_CATALOG_OP_GET_NAMESPACE,
+					catalogName, namespaceName, NULL);
+	return false;
+}
+
+
+/*
+ * UppercaseIdentifierCandidate returns the ASCII-uppercase form of name when
+ * name has lowercase letters and no uppercase ones, and NULL otherwise.
+ * Snowflake stores unquoted identifiers in uppercase, and those are ASCII
+ * only, so a lowercase name typed in Postgres usually means the uppercase one.
+ */
+static char *
+UppercaseIdentifierCandidate(const char *name)
+{
+	bool		hasLowercase = false;
+
+	for (const char *cursor = name; *cursor != '\0'; cursor++)
 	{
-		/*
-		 * A 404 could mean the namespace doesn't exist, or the catalog itself
-		 * doesn't exist. Verify that the catalog exists first.
-		 */
-		if (!RestCatalogExists(opts, catalogName))
-		{
+		if (*cursor >= 'A' && *cursor <= 'Z')
+			return NULL;
+		if (*cursor >= 'a' && *cursor <= 'z')
+			hasLowercase = true;
+	}
+
+	if (!hasLowercase)
+		return NULL;
+
+	char	   *uppercaseName = pstrdup(name);
+
+	for (char *cursor = uppercaseName; *cursor != '\0'; cursor++)
+		*cursor = pg_ascii_toupper((unsigned char) *cursor);
+
+	return uppercaseName;
+}
+
+
+/*
+ * ResolveReadOnlyRestCatalogTable loads a table that a read-only REST catalog
+ * table is about to attach to. Each of the catalog, namespace and table names
+ * is used as given when it exists, and otherwise in uppercase when that
+ * exists, in which case the pointer is replaced with the uppercase name so
+ * the caller can store the name that matched.
+ */
+RestCatalogLoadTableResult
+ResolveReadOnlyRestCatalogTable(RestCatalogOptions * opts, char **catalogName,
+								char **namespaceName, char **tableName)
+{
+	bool		namespaceExists = RestNamespaceExists(opts, *catalogName, *namespaceName);
+
+	/* a 404 on the namespace can also mean the catalog does not exist */
+	if (!namespaceExists && !RestCatalogExists(opts, *catalogName))
+	{
+		char	   *uppercaseCatalogName = UppercaseIdentifierCandidate(*catalogName);
+
+		if (uppercaseCatalogName == NULL ||
+			!RestCatalogExists(opts, uppercaseCatalogName))
 			ereport(ERROR,
 					(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
 					 errmsg("catalog \"%s\" does not exist in the rest catalog server",
-							catalogName),
+							*catalogName),
 					 errhint("Create the catalog in the rest catalog server, "
 							 "or check the catalog_name option.")));
-		}
 
-		ereport(ERROR,
-				(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
-				 errmsg("namespace \"%s\" does not exist in the rest catalog while creating on catalog \"%s\"",
-						namespaceName, catalogName)));
+		*catalogName = uppercaseCatalogName;
+		namespaceExists = RestNamespaceExists(opts, *catalogName, *namespaceName);
 	}
-	else if (httpResult.status != 200)
+
+	if (!namespaceExists)
 	{
-		/*
-		 * Report the error to the user. Expected errors: 400 - Bad Request
-		 * 401 - Unauthorized 403 - Forbidden 419 - Credentials timed out 503
-		 * - Slowdown 5XX - Internal Server Error
-		 */
-		ReportHTTPError(httpResult, ERROR);
+		char	   *uppercaseNamespaceName = UppercaseIdentifierCandidate(*namespaceName);
+
+		if (uppercaseNamespaceName == NULL ||
+			!RestNamespaceExists(opts, *catalogName, uppercaseNamespaceName))
+			ereport(ERROR,
+					(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+					 errmsg("namespace \"%s\" does not exist in the rest catalog while creating on catalog \"%s\"",
+							*namespaceName, *catalogName)));
+
+		*namespaceName = uppercaseNamespaceName;
 	}
+
+	RestCatalogLoadTableResult result = {0};
+	bool		missingOk = true;
+
+	if (TryLoadTableFromRestCatalog(opts, *catalogName, *namespaceName,
+									*tableName, missingOk, &result))
+		return result;
+
+	char	   *uppercaseTableName = UppercaseIdentifierCandidate(*tableName);
+
+	if (uppercaseTableName != NULL &&
+		TryLoadTableFromRestCatalog(opts, *catalogName, *namespaceName,
+									uppercaseTableName, missingOk, &result))
+	{
+		*tableName = uppercaseTableName;
+		return result;
+	}
+
+	/* repeat the load as given to report the catalog's own error */
+	return LoadTableFromRestCatalog(opts, *catalogName, *namespaceName, *tableName);
 }
 
 
@@ -552,12 +693,16 @@ FreeCachedVendedCredentials(VendedCredentials * creds)
 		pfree(creds->sessionToken);
 	if (creds->region != NULL)
 		pfree(creds->region);
-	if (creds->endpoint != NULL)
-		pfree(creds->endpoint);
 	if (creds->urlStyle != NULL)
 		pfree(creds->urlStyle);
-	if (creds->useSsl != NULL)
-		pfree(creds->useSsl);
+	if (creds->accountName != NULL)
+		pfree(creds->accountName);
+	if (creds->sasToken != NULL)
+		pfree(creds->sasToken);
+	if (creds->blobEndpoint != NULL)
+		pfree(creds->blobEndpoint);
+	if (creds->dfsEndpoint != NULL)
+		pfree(creds->dfsEndpoint);
 	if (creds->scope != NULL)
 		pfree(creds->scope);
 
@@ -688,18 +833,25 @@ StoreVendedCredentialsInCache(List *credentials,
 		VendedCredentials *creds = lfirst(credsCell);
 		VendedCredentials *cached = palloc0(sizeof(VendedCredentials));
 
-		cached->accessKeyId = pstrdup(creds->accessKeyId);
-		cached->secretAccessKey = pstrdup(creds->secretAccessKey);
+		cached->provider = creds->provider;
+		cached->accessKeyId = creds->accessKeyId ?
+			pstrdup(creds->accessKeyId) : NULL;
+		cached->secretAccessKey = creds->secretAccessKey ?
+			pstrdup(creds->secretAccessKey) : NULL;
 		cached->sessionToken = creds->sessionToken ?
 			pstrdup(creds->sessionToken) : NULL;
 		cached->region = creds->region ?
 			pstrdup(creds->region) : NULL;
-		cached->endpoint = creds->endpoint ?
-			pstrdup(creds->endpoint) : NULL;
 		cached->urlStyle = creds->urlStyle ?
 			pstrdup(creds->urlStyle) : NULL;
-		cached->useSsl = creds->useSsl ?
-			pstrdup(creds->useSsl) : NULL;
+		cached->accountName = creds->accountName ?
+			pstrdup(creds->accountName) : NULL;
+		cached->sasToken = creds->sasToken ?
+			pstrdup(creds->sasToken) : NULL;
+		cached->blobEndpoint = creds->blobEndpoint ?
+			pstrdup(creds->blobEndpoint) : NULL;
+		cached->dfsEndpoint = creds->dfsEndpoint ?
+			pstrdup(creds->dfsEndpoint) : NULL;
 		cached->scope = creds->scope ?
 			pstrdup(creds->scope) : NULL;
 		cached->serverOid = creds->serverOid;
@@ -747,14 +899,35 @@ StoreVendedCredentialsInCache(List *credentials,
  * If vended credentials are obtained, they are also stored in the
  * vended credentials cache, so a resolve triggered later in the same
  * statement reuses them instead of issuing a second REST round-trip.
+ * A response without them evicts what the cache held for the table.
  */
 RestCatalogLoadTableResult
 LoadTableFromRestCatalog(RestCatalogOptions * opts, const char *restCatalogName,
 						 const char *namespaceName, const char *relationName)
 {
+	RestCatalogLoadTableResult result = {0};
+	bool		missingOk = false;
+
+	TryLoadTableFromRestCatalog(opts, restCatalogName, namespaceName,
+								relationName, missingOk, &result);
+
+	return result;
+}
+
+
+/*
+ * TryLoadTableFromRestCatalog is LoadTableFromRestCatalog that, when
+ * missingOk is set, returns false instead of raising an error when the
+ * catalog answers 404.
+ */
+static bool
+TryLoadTableFromRestCatalog(RestCatalogOptions * opts, const char *restCatalogName,
+							const char *namespaceName, const char *relationName,
+							bool missingOk, RestCatalogLoadTableResult * result)
+{
 	char	   *getUrl =
 		psprintf(REST_CATALOG_TABLE,
-				 opts->baseUri, URLEncodePath(restCatalogName), URLEncodePath(namespaceName), URLEncodePath(relationName));
+				 opts->baseUri, URLEncodePrefix(restCatalogName), URLEncodePath(namespaceName), URLEncodePath(relationName));
 
 	List	   *headers = GetHeadersWithAuth(opts);
 
@@ -762,17 +935,22 @@ LoadTableFromRestCatalog(RestCatalogOptions * opts, const char *restCatalogName,
 		headers = lappend(headers,
 						  pstrdup("X-Iceberg-Access-Delegation: vended-credentials"));
 
-	HttpResult	hr = SendRequestToRestCatalog(opts, HTTP_GET, getUrl, NULL, headers);
+	HttpResult	hr = SendRequestToRestCatalog(opts, REST_CATALOG_OP_LOAD_TABLE, HTTP_GET, getUrl, NULL, headers);
+
+	if (hr.status == 404 && missingOk)
+		return false;
 
 	if (hr.status != 200)
-		ReportHTTPError(hr, ERROR);
+		ReportHTTPError(hr, ERROR, REST_CATALOG_OP_LOAD_TABLE,
+						restCatalogName, namespaceName, relationName);
 
-	RestCatalogLoadTableResult result = {0};
-
-	result.metadataLocation = JsonbGetStringByPath(hr.body, 1, "metadata-location");
-	if (result.metadataLocation == NULL)
+	result->metadataLocation = JsonbGetStringByPath(hr.body, 1, "metadata-location");
+	if (result->metadataLocation == NULL)
 		ereport(ERROR,
 				(errmsg("key \"metadata-location\" missing in json response")));
+
+	result->metadataLocation = S3URLFromHadoopScheme(result->metadataLocation);
+	ErrorIfURLLeavesObjectStorage(result->metadataLocation, NULL);
 
 	/*
 	 * A loadTable response carries the table's whole metadata document, and
@@ -782,19 +960,29 @@ LoadTableFromRestCatalog(RestCatalogOptions * opts, const char *restCatalogName,
 	Datum		bodyDatum = DirectFunctionCall1(jsonb_in, CStringGetDatum(hr.body));
 	Jsonb	   *body = DatumGetJsonbP(bodyDatum);
 
-	result.metadata = JsonbGetObject(body, "metadata");
+	result->metadata = JsonbGetObject(body, "metadata");
 
 	if (opts->enableVendedCredentials)
 	{
-		result.vendedCredentials = ExtractVendedCredentials(body, opts);
+		result->vendedCredentials = ExtractVendedCredentials(body, opts,
+															 restCatalogName,
+															 namespaceName,
+															 relationName);
+		result->tableRoot = TableRootFromLoadTableResponse(body);
 
-		StoreVendedCredentialsInCache(result.vendedCredentials,
-									  opts->userMappingOid,
-									  restCatalogName, namespaceName,
-									  relationName);
+		if (result->vendedCredentials != NIL)
+			StoreVendedCredentialsInCache(result->vendedCredentials,
+										  opts->userMappingOid,
+										  restCatalogName, namespaceName,
+										  relationName);
+		else
+			ForgetVendedCredentialsInCache(opts->serverOid,
+										   opts->userMappingOid,
+										   restCatalogName, namespaceName,
+										   relationName);
 	}
 
-	return result;
+	return true;
 }
 
 
@@ -818,13 +1006,13 @@ LoadRestCatalogMetadataLocation(RestCatalogOptions * opts, const char *restCatal
 
 
 /*
- * NormalizeS3Prefix returns a copy of prefix guaranteed to end with a
+ * NormalizeScopePrefix returns a copy of prefix guaranteed to end with a
  * trailing slash.  DuckDB selects a secret by longest-matching SCOPE
  * prefix, so without the trailing slash a scope of ".../t" would also
  * match a sibling table ".../t2".
  */
 static char *
-NormalizeS3Prefix(const char *prefix)
+NormalizeScopePrefix(const char *prefix)
 {
 	size_t		len = strlen(prefix);
 
@@ -892,18 +1080,41 @@ GetVendedConfigString(Jsonb *body, const char *mapKey, const char *leafKey)
 
 
 /*
- * ParseVendedCredsFromConfig builds a VendedCredentials from an Iceberg
- * config map (see GetVendedConfigString for the mapKey convention).
+ * ParseVendedExpiresAtMs converts an Iceberg "*-expires-at-ms" value
+ * (unix epoch millis) to a timestamp, or returns 0 when there is none to
+ * convert, so short-lived credentials are not cached past their real
+ * lifetime.
+ */
+static TimestampTz
+ParseVendedExpiresAtMs(const char *expiresMsStr)
+{
+	if (expiresMsStr == NULL)
+		return 0;
+
+	char	   *endptr = NULL;
+	long long	expiresMs = strtoll(expiresMsStr, &endptr, 10);
+
+	if (endptr == expiresMsStr || *endptr != '\0' || expiresMs <= 0)
+		return 0;
+
+	return (TimestampTz) IcebergTimestampMsToPostgresTimestamp((Timestamp) expiresMs);
+}
+
+
+/*
+ * ParseVendedS3CredsFromConfig builds an S3 VendedCredentials from an
+ * Iceberg config map (see GetVendedConfigString for the mapKey
+ * convention).
  *
  * Returns NULL unless at least the access key and secret are present.
  * The scope field is left unset here; the caller assigns it from the
- * storage-credential prefix or the table location.  The expiry is
- * parsed from "s3.session-token-expires-at-ms" (unix epoch millis) when
- * the catalog provides it, so short-lived STS credentials are not
- * cached past their real lifetime.
+ * storage-credential prefix or the table location, which an S3
+ * credential does not depend on.  The expiry is parsed from
+ * "s3.session-token-expires-at-ms" when the catalog provides it.
  */
 static VendedCredentials *
-ParseVendedCredsFromConfig(Jsonb *body, const char *mapKey, Oid serverOid)
+ParseVendedS3CredsFromConfig(Jsonb *body, const char *mapKey,
+							 const char *scope, Oid serverOid)
 {
 	char	   *accessKeyId = GetVendedConfigString(body, mapKey, "s3.access-key-id");
 	char	   *secretAccessKey = GetVendedConfigString(body, mapKey, "s3.secret-access-key");
@@ -923,45 +1134,10 @@ ParseVendedCredsFromConfig(Jsonb *body, const char *mapKey, Oid serverOid)
 	creds->fetchedAt = GetCurrentTimestamp();
 
 	/*
-	 * Iceberg states the endpoint as a URL, while DuckDB wants a bare
-	 * host[:port] plus a separate USE_SSL.  Split the two apart, so a catalog
-	 * pointing at a plaintext store is honored instead of being inherited
-	 * from whatever secret happens to cover the prefix.
+	 * s3.endpoint is deliberately not read: where a vended secret sends its
+	 * requests is decided by the secret that already covers the prefix (see
+	 * PushNamedS3Secret), not by the catalog.
 	 */
-	char	   *endpointUrl = GetVendedConfigString(body, mapKey, "s3.endpoint");
-
-	if (endpointUrl != NULL)
-	{
-		if (pg_strncasecmp(endpointUrl, "https://", 8) == 0)
-		{
-			creds->endpoint = pstrdup(endpointUrl + 8);
-			creds->useSsl = pstrdup("true");
-		}
-		else if (pg_strncasecmp(endpointUrl, "http://", 7) == 0)
-		{
-			creds->endpoint = pstrdup(endpointUrl + 7);
-			creds->useSsl = pstrdup("false");
-		}
-		else
-		{
-			/* No scheme to read SSL from; leave it to be inherited. */
-			creds->endpoint = pstrdup(endpointUrl);
-		}
-
-		/* A trailing slash is part of a URL, not of a DuckDB endpoint. */
-		int			endpointLen = strlen(creds->endpoint);
-
-		while (endpointLen > 0 && creds->endpoint[endpointLen - 1] == '/')
-			creds->endpoint[--endpointLen] = '\0';
-
-		if (endpointLen == 0)
-		{
-			pfree(creds->endpoint);
-			creds->endpoint = NULL;
-		}
-
-		pfree(endpointUrl);
-	}
 
 	/*
 	 * Map the Iceberg "s3.path-style-access" boolean onto DuckDB's URL_STYLE.
@@ -983,20 +1159,659 @@ ParseVendedCredsFromConfig(Jsonb *body, const char *mapKey, Oid serverOid)
 			creds->urlStyle = pstrdup(usePathStyle ? "path" : "vhost");
 	}
 
-	char	   *expiresMsStr = GetVendedConfigString(body, mapKey,
-													 "s3.session-token-expires-at-ms");
-
-	if (expiresMsStr != NULL)
-	{
-		char	   *endptr = NULL;
-		long long	expiresMs = strtoll(expiresMsStr, &endptr, 10);
-
-		if (endptr != expiresMsStr && *endptr == '\0' && expiresMs > 0)
-			creds->expiresAt =
-				(TimestampTz) IcebergTimestampMsToPostgresTimestamp((Timestamp) expiresMs);
-	}
+	creds->expiresAt =
+		ParseVendedExpiresAtMs(GetVendedConfigString(body, mapKey,
+													 "s3.session-token-expires-at-ms"));
 
 	return creds;
+}
+
+
+/*
+ * AzureAccountHostFromLocation returns the storage host a fully
+ * qualified Azure URL names -- abfss://<container>@<host>/..., or
+ * <host>/<container>/... after az://, azure:// or abfss:// -- and NULL
+ * for any other URL.  That includes az://<container>/..., which names no
+ * account at all.
+ */
+static char *
+AzureAccountHostFromLocation(const char *location)
+{
+	static const char *const azurePrefixes[] = {
+		AZURE_DLS_URL_PREFIX,
+		AZURE_BLOB_URL_PREFIX,
+		AZURE_URL_PREFIX,
+	};
+	const char *authority = NULL;
+
+	if (location == NULL)
+		return NULL;
+
+	for (int i = 0; i < lengthof(azurePrefixes); i++)
+	{
+		size_t		prefixLen = strlen(azurePrefixes[i]);
+
+		if (pg_strncasecmp(location, azurePrefixes[i], prefixLen) == 0)
+		{
+			authority = location + prefixLen;
+			break;
+		}
+	}
+
+	if (authority == NULL)
+		return NULL;
+
+	size_t		authorityLen = strcspn(authority, "/");
+	const char *atSign = memchr(authority, '@', authorityLen);
+	const char *host = atSign != NULL ? atSign + 1 : authority;
+	size_t		hostLen = authorityLen - (host - authority);
+
+	if (memchr(host, '.', hostLen) == NULL)
+		return NULL;
+
+	return pnstrdup(host, hostLen);
+}
+
+
+/*
+ * IsAzureStorageAccountName returns whether name is one Azure accepts for
+ * a storage account: 3 to 24 letters and digits.  The Azure SDK builds
+ * https://<account>.blob.core.windows.net itself when no endpoint is set,
+ * so anything else -- a '#' or '?', say -- would change which host that
+ * URL names.
+ */
+static bool
+IsAzureStorageAccountName(const char *name)
+{
+	if (name == NULL)
+		return false;
+
+	size_t		nameLen = strlen(name);
+
+	if (nameLen < 3 || nameLen > 24)
+		return false;
+
+	for (size_t i = 0; i < nameLen; i++)
+	{
+		if (!isalnum((unsigned char) name[i]))
+			return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * AzureEndpointsFromHost derives the blob and DFS endpoints of the
+ * storage account a host such as <account>.dfs.<suffix> names.  The
+ * suffix comes from the host rather than being assumed, which is what
+ * keeps a sovereign cloud (core.usgovcloudapi.net, say) from being
+ * addressed as the public one.  A host that names neither service is
+ * used as is for both.
+ */
+static void
+AzureEndpointsFromHost(const char *host, char **blobEndpoint,
+					   char **dfsEndpoint)
+{
+	static const char *const services[] = {".dfs.", ".blob."};
+	int			accountLen = strcspn(host, ".");
+
+	for (int i = 0; i < lengthof(services); i++)
+	{
+		size_t		serviceLen = strlen(services[i]);
+
+		if (pg_strncasecmp(host + accountLen, services[i], serviceLen) == 0)
+		{
+			const char *suffix = host + accountLen + serviceLen;
+
+			*blobEndpoint = psprintf("https://%.*s.blob.%s", accountLen, host,
+									 suffix);
+			*dfsEndpoint = psprintf("https://%.*s.dfs.%s", accountLen, host,
+									suffix);
+			return;
+		}
+	}
+
+	*blobEndpoint = psprintf("https://%s", host);
+	*dfsEndpoint = pstrdup(*blobEndpoint);
+}
+
+
+/*
+ * The domains Azure Storage serves its accounts under, in each cloud.
+ * Anyone can create an account in any of them.
+ */
+static const char *const AzureStorageDomains[] = {
+	".core.windows.net",
+	".core.usgovcloudapi.net",
+	".core.chinacloudapi.cn",
+	".storage.azure.net",
+};
+
+
+/*
+ * HostEndsWith returns whether the hostLen bytes at host end in suffix,
+ * with at least one byte before it.
+ */
+static bool
+HostEndsWith(const char *host, size_t hostLen, const char *suffix)
+{
+	size_t		suffixLen = strlen(suffix);
+
+	return hostLen > suffixLen &&
+		pg_strncasecmp(host + hostLen - suffixLen, suffix, suffixLen) == 0;
+}
+
+
+/*
+ * IsAccountEndpoint returns whether an endpoint IsAllowedAzureEndpoint
+ * accepted can only reach the storage account host names.  The default
+ * pg_lake.allowed_azure_host_suffixes admits every account under Azure's
+ * storage domains, including ones the catalog's operator created, so an
+ * endpoint there has to name host's account, in host's cloud, and carry
+ * no path, since a path would put the requests in another container.  A
+ * host outside those domains is one an administrator admitted, an
+ * emulator say, and is taken as is.
+ */
+static bool
+IsAccountEndpoint(const char *endpoint, const char *host)
+{
+	/* AzureEndpointOverride has checked for an http(s):// prefix */
+	const char *endpointHost = strstr(endpoint, "://") + strlen("://");
+	size_t		endpointHostLen = 0;
+
+	while (isalnum((unsigned char) endpointHost[endpointHostLen]) ||
+		   endpointHost[endpointHostLen] == '.' ||
+		   endpointHost[endpointHostLen] == '-')
+		endpointHostLen++;
+
+	for (int i = 0; i < lengthof(AzureStorageDomains); i++)
+	{
+		const char *domain = AzureStorageDomains[i];
+
+		if (!HostEndsWith(endpointHost, endpointHostLen, domain))
+			continue;
+
+		const char *rest = endpointHost + endpointHostLen;
+		size_t		accountLen = strcspn(host, ".");
+
+		if (*rest == ':')
+			rest += 1 + strspn(rest + 1, "0123456789");
+
+		return *rest == '\0' &&
+			HostEndsWith(host, strlen(host), domain) &&
+			strcspn(endpointHost, ".") == accountLen &&
+			pg_strncasecmp(endpointHost, host, accountLen) == 0;
+	}
+
+	return true;
+}
+
+
+/*
+ * AzureEndpointOverride returns the endpoint a config map states for the
+ * storage account host names, under adls.connection-string.<host> or
+ * .<account>.  In Iceberg's ADLS FileIO that key holds an endpoint URL
+ * rather than a connection string, and is how an emulator or a private
+ * endpoint is reached.  Anything but an http(s) URL is ignored, and so
+ * is the bare adls.connection-string, which PyIceberg uses for a real
+ * connection string.
+ *
+ * A role that can create a catalog server can make the catalog say
+ * anything, and the Azure SDK sends every request to the endpoint the
+ * secret carries, whatever host the URL names.  So the endpoint is held
+ * to pg_lake.allowed_azure_host_suffixes, the list a user-supplied Azure
+ * URL is held to, and one outside it is ignored rather than handed over:
+ * it would otherwise send pgduck_server's requests to any host.  It also
+ * has to be the account's own (IsAccountEndpoint), since the secret serves
+ * every session reading under the table's location.
+ */
+static char *
+AzureEndpointOverride(Jsonb *body, const char *mapKey, const char *host,
+					  const char *accountName, Oid serverOid)
+{
+	char	   *endpoint = GetVendedConfigString(body, mapKey,
+												 psprintf("adls.connection-string.%s",
+														  host));
+
+	if (endpoint == NULL)
+		endpoint = GetVendedConfigString(body, mapKey,
+										 psprintf("adls.connection-string.%s",
+												  accountName));
+
+	if (endpoint == NULL ||
+		(pg_strncasecmp(endpoint, HTTPS_URL_PREFIX, strlen(HTTPS_URL_PREFIX)) != 0 &&
+		 pg_strncasecmp(endpoint, HTTP_URL_PREFIX, strlen(HTTP_URL_PREFIX)) != 0))
+		return NULL;
+
+	int			endpointLen = strlen(endpoint);
+
+	while (endpointLen > 0 && endpoint[endpointLen - 1] == '/')
+		endpoint[--endpointLen] = '\0';
+
+	char	   *reportKey = psprintf("endpoint/%u/%s/%s", serverOid,
+									 accountName, endpoint);
+
+	if (!IsAllowedAzureEndpoint(endpoint))
+	{
+		bool		firstReport = FirstVendedReport(reportKey);
+
+		if (firstReport)
+			LogCatalogAzureEndpointNotAllowed();
+
+		ereport(firstReport ? WARNING : DEBUG2,
+				(errmsg("ignoring the endpoint the catalog vended for Azure "
+						"storage account \"%s\"", accountName),
+				 errdetail("\"%s\" does not name a host under "
+						   "pg_lake.allowed_azure_host_suffixes.",
+						   RedactSensitiveText(endpoint)),
+				 errhint("Add the endpoint's host to "
+						 "pg_lake.allowed_azure_host_suffixes to reach it.")));
+		return NULL;
+	}
+
+	if (!IsAccountEndpoint(endpoint, host))
+	{
+		bool		firstReport = FirstVendedReport(reportKey);
+
+		if (firstReport)
+			LogCatalogAzureEndpointNotAllowed();
+
+		ereport(firstReport ? WARNING : DEBUG2,
+				(errmsg("ignoring the endpoint the catalog vended for Azure "
+						"storage account \"%s\"", accountName),
+				 errdetail("\"%s\" is not that storage account's endpoint.",
+						   RedactSensitiveText(endpoint))));
+		return NULL;
+	}
+
+	return endpoint;
+}
+
+
+/*
+ * SasTokenExpiry returns the expiry a SAS token states for itself in its
+ * signed-expiry ("se") field, or 0 when it states none that parses.  Azure
+ * writes it in UTC, as a date or a date and time, percent-encoded like the
+ * rest of the token.
+ */
+static TimestampTz
+SasTokenExpiry(const char *sasToken)
+{
+	const char *field = sasToken;
+
+	while (field != NULL && strncmp(field, "se=", 3) != 0)
+	{
+		field = strchr(field, '&');
+		if (field != NULL)
+			field++;
+	}
+
+	if (field == NULL)
+		return 0;
+
+	const char *encoded = field + 3;
+	size_t		encodedLen = strcspn(encoded, "&");
+	StringInfoData value;
+
+	initStringInfo(&value);
+
+	for (size_t i = 0; i < encodedLen; i++)
+	{
+		char		c = encoded[i];
+
+		if (c == '%' && i + 2 < encodedLen &&
+			isxdigit((unsigned char) encoded[i + 1]) &&
+			isxdigit((unsigned char) encoded[i + 2]))
+		{
+			char		hex[3] = {encoded[i + 1], encoded[i + 2], '\0'};
+
+			c = (char) strtol(hex, NULL, 16);
+			i += 2;
+		}
+
+		/* timestamptz_in also takes words such as "infinity" */
+		if (c == '\0' || (!isdigit((unsigned char) c) && strchr("-:.TZ", c) == NULL))
+			return 0;
+
+		appendStringInfoChar(&value, c);
+	}
+
+	if (strchr(value.data, 'T') == NULL)
+		appendStringInfoString(&value, "T00:00:00");
+
+	if (value.data[value.len - 1] != 'Z')
+		appendStringInfoChar(&value, 'Z');
+
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	Datum		expiry;
+
+	if (!DirectInputFunctionCallSafe(timestamptz_in, value.data, InvalidOid, -1,
+									 (Node *) &escontext, &expiry))
+		return 0;
+
+	return DatumGetTimestampTz(expiry);
+}
+
+
+/*
+ * ParseVendedAzureCredsFromConfig builds an Azure VendedCredentials from
+ * the SAS token an Iceberg config map carries for the storage account
+ * scope's host names, or returns NULL when it carries none for that
+ * account.
+ *
+ * Catalogs state one token under several keys so every client finds its
+ * own spelling: adls.sas-token.<host> (Iceberg 1.8 and later),
+ * adls.sas-token.<account> (Iceberg 1.7), and a bare adls.sas-token
+ * paired with adls.account-name (PyIceberg).  They are tried in that
+ * order, and a bare token stated for some other account is not this
+ * table's credential.  It expires when the catalog says, or else when the
+ * token itself says.
+ *
+ * A scope that names no account, az://<container>/..., gets no
+ * credential: the secret serves every session reading under scope, and
+ * the account would be whichever one the catalog states.
+ */
+static VendedCredentials *
+ParseVendedAzureCredsFromConfig(Jsonb *body, const char *mapKey,
+								const char *scope, Oid serverOid)
+{
+	char	   *host = AzureAccountHostFromLocation(scope);
+
+	if (host == NULL)
+		return NULL;
+
+	char	   *statedAccount = GetVendedConfigString(body, mapKey,
+													  "adls.account-name");
+	char	   *accountName = pnstrdup(host, strcspn(host, "."));
+
+	if (!IsAzureStorageAccountName(accountName))
+		return NULL;
+
+	char	   *sasToken = GetVendedConfigString(body, mapKey,
+												 psprintf("adls.sas-token.%s",
+														  host));
+
+	if (sasToken == NULL)
+		sasToken = GetVendedConfigString(body, mapKey,
+										 psprintf("adls.sas-token.%s",
+												  accountName));
+
+	if (sasToken == NULL &&
+		(statedAccount == NULL || strcmp(statedAccount, accountName) == 0))
+		sasToken = GetVendedConfigString(body, mapKey, "adls.sas-token");
+
+	/* a SAS token is often written as the query string it came from */
+	if (sasToken != NULL && sasToken[0] == '?')
+		sasToken = sasToken[1] != '\0' ? pstrdup(sasToken + 1) : NULL;
+
+	if (sasToken == NULL)
+		return NULL;
+
+	VendedCredentials *creds = palloc0(sizeof(VendedCredentials));
+
+	creds->provider = VENDED_STORAGE_AZURE;
+	creds->accountName = accountName;
+	creds->sasToken = sasToken;
+	creds->serverOid = serverOid;
+	creds->fetchedAt = GetCurrentTimestamp();
+
+	char	   *endpoint = AzureEndpointOverride(body, mapKey, host, accountName,
+												 serverOid);
+
+	if (endpoint != NULL)
+	{
+		creds->blobEndpoint = endpoint;
+		creds->dfsEndpoint = pstrdup(endpoint);
+	}
+	else
+	{
+		AzureEndpointsFromHost(host, &creds->blobEndpoint, &creds->dfsEndpoint);
+
+		/*
+		 * The host comes from the catalog's location for the table, which
+		 * nothing has vetted, so what it yields is held to the same list.
+		 * Left unset, the Azure SDK reaches the account at its public
+		 * endpoint.
+		 */
+		if (!IsAllowedAzureEndpoint(creds->blobEndpoint) ||
+			!IsAllowedAzureEndpoint(creds->dfsEndpoint))
+		{
+			creds->blobEndpoint = NULL;
+			creds->dfsEndpoint = NULL;
+		}
+	}
+
+	char	   *expiresMsStr = GetVendedConfigString(body, mapKey,
+													 psprintf("adls.sas-token-expires-at-ms.%s",
+															  host));
+
+	if (expiresMsStr == NULL)
+		expiresMsStr = GetVendedConfigString(body, mapKey,
+											 psprintf("adls.sas-token-expires-at-ms.%s",
+													  accountName));
+
+	creds->expiresAt = ParseVendedExpiresAtMs(expiresMsStr);
+
+	if (creds->expiresAt == 0)
+		creds->expiresAt = SasTokenExpiry(sasToken);
+
+	return creds;
+}
+
+
+/*
+ * A kind of storage a credential can be vended for.  parse turns its
+ * config map into a credential, NULL when pg_lake cannot use credentials
+ * for that storage at all.  settingKeys are the keys an HTTP trace masks
+ * that are nonetheless settings rather than a credential, such as an
+ * endpoint or an encryption key; an entry ending in '.' is a prefix.
+ * requirement says what a usable credential needs, for the report on one
+ * that is not.
+ */
+typedef struct VendedStorage
+{
+	const char *name;
+	const char *keyNamespace;
+	const char *const *settingKeys;
+	VendedCredentials *(*parse) (Jsonb *body, const char *mapKey,
+								 const char *scope, Oid serverOid);
+	const char *requirement;
+}			VendedStorage;
+
+static const char *const S3SettingKeys[] = {
+	"s3.sse.key", NULL
+};
+
+static const char *const AzureSettingKeys[] = {
+	"adls.connection-string.", NULL
+};
+
+static const char *const GcsSettingKeys[] = {
+	"gcs.encryption-key", "gcs.decryption-key", NULL
+};
+
+static const char *const NoSettingKeys[] = {NULL};
+
+static const VendedStorage S3Storage = {
+	"S3", "s3.", S3SettingKeys, ParseVendedS3CredsFromConfig,
+	"pg_lake needs an S3 access key and secret."
+};
+
+static const VendedStorage AzureStorage = {
+	"Azure Data Lake Storage", "adls.", AzureSettingKeys,
+	ParseVendedAzureCredsFromConfig,
+	"pg_lake needs a SAS token for the storage account the table's location names."
+};
+
+static const VendedStorage GcsStorage = {
+	"Google Cloud Storage", "gcs.", GcsSettingKeys, NULL,
+	"pg_lake cannot use vended credentials for Google Cloud Storage."
+};
+
+static const VendedStorage UnknownStorage = {
+	"an unrecognized kind of storage", NULL, NoSettingKeys, NULL,
+	"pg_lake can use vended credentials for S3 and Azure storage only."
+};
+
+static const VendedStorage *const KnownVendedStorage[] = {
+	&S3Storage, &AzureStorage, &GcsStorage
+};
+
+static const struct
+{
+	const char *urlPrefix;
+	const		VendedStorage *storage;
+}			VendedStorageSchemes[] = {
+	{S3_URL_PREFIX, &S3Storage},
+	{AZURE_DLS_URL_PREFIX, &AzureStorage},
+	{AZURE_BLOB_URL_PREFIX, &AzureStorage},
+	{AZURE_URL_PREFIX, &AzureStorage},
+	{GCS_URL_PREFIX, &GcsStorage},
+	{GCS_ALT_URL_PREFIX, &GcsStorage},
+};
+
+
+/*
+ * VendedStorageForLocation returns the storage a location's scheme
+ * names, or NULL when there is no location or it names none pg_lake
+ * knows.
+ */
+static const VendedStorage *
+VendedStorageForLocation(const char *location)
+{
+	if (location == NULL)
+		return NULL;
+
+	for (int i = 0; i < lengthof(VendedStorageSchemes); i++)
+	{
+		const char *urlPrefix = VendedStorageSchemes[i].urlPrefix;
+
+		if (pg_strncasecmp(location, urlPrefix, strlen(urlPrefix)) == 0)
+			return VendedStorageSchemes[i].storage;
+	}
+
+	return NULL;
+}
+
+
+/*
+ * ParseVendedCredsFromConfig builds a VendedCredentials from an Iceberg
+ * config map vended for scope.  The storage it is for is the one scope's
+ * scheme names, which is what picks the parser, so a credential for any
+ * other storage is never taken for this one's.  Only when scope names no
+ * storage pg_lake knows is every parser tried.
+ *
+ * Returns NULL when the map yields no credential pg_lake can use, with
+ * *storage set to the storage it was vended for, or NULL when that is
+ * unknown.
+ */
+static VendedCredentials *
+ParseVendedCredsFromConfig(Jsonb *body, const char *mapKey,
+						   const char *scope, Oid serverOid,
+						   const VendedStorage * *storage)
+{
+	*storage = VendedStorageForLocation(scope);
+
+	if (*storage != NULL)
+		return (*storage)->parse != NULL ?
+			(*storage)->parse(body, mapKey, scope, serverOid) : NULL;
+
+	for (int i = 0; i < lengthof(KnownVendedStorage); i++)
+	{
+		const		VendedStorage *candidate = KnownVendedStorage[i];
+
+		if (candidate->parse == NULL)
+			continue;
+
+		VendedCredentials *creds = candidate->parse(body, mapKey, scope,
+													serverOid);
+
+		if (creds != NULL)
+		{
+			*storage = candidate;
+			return creds;
+		}
+	}
+
+	return NULL;
+}
+
+
+/*
+ * IsVendedSettingKey returns whether key is one of the storage's
+ * settingKeys.
+ */
+static bool
+IsVendedSettingKey(const VendedStorage * storage, const char *key)
+{
+	for (const char *const *setting = storage->settingKeys; *setting; setting++)
+	{
+		size_t		settingLen = strlen(*setting);
+
+		if ((*setting)[settingLen - 1] == '.' ?
+			strncmp(key, *setting, settingLen) == 0 :
+			strcmp(key, *setting) == 0)
+			return true;
+	}
+
+	return false;
+}
+
+
+/*
+ * UnusableVendedCredential returns the storage to report a credential
+ * for, when a config map that yielded none pg_lake can use vended one
+ * anyway, and NULL when it vended nothing.
+ *
+ * A key is a credential when an HTTP trace masks its value
+ * (IsSensitiveKey).  That list has to name every credential a catalog
+ * vends, or the trace would leak it, whereas a config map states any
+ * number of settings -- "gcs.project-id", "s3.sse.type" -- whether or not
+ * anything was vended.  One of the storage's settingKeys is passed over
+ * even so.  Every credential in a storage-credentials entry
+ * (isEntry) counts, but the legacy config map also carries the catalog's
+ * own, such as a table-scoped "token", so there only keys in the
+ * storage's namespace do.  With the storage unknown, a key's namespace
+ * says which it is for.
+ */
+static const VendedStorage *
+UnusableVendedCredential(Jsonb *body, const char *mapKey,
+						 const VendedStorage * storage, bool isEntry)
+{
+	List	   *keys = JsonbObjectKeys(body, mapKey);
+	ListCell   *keyCell = NULL;
+
+	foreach(keyCell, keys)
+	{
+		const char *key = lfirst(keyCell);
+		const		VendedStorage *keyStorage = storage;
+
+		if (!IsSensitiveKey(key))
+			continue;
+
+		for (int i = 0; keyStorage == NULL && i < lengthof(KnownVendedStorage); i++)
+		{
+			const char *keyNamespace = KnownVendedStorage[i]->keyNamespace;
+
+			if (strncmp(key, keyNamespace, strlen(keyNamespace)) == 0)
+				keyStorage = KnownVendedStorage[i];
+		}
+
+		bool		inNamespace = keyStorage != NULL &&
+			strncmp(key, keyStorage->keyNamespace,
+					strlen(keyStorage->keyNamespace)) == 0;
+
+		if (!isEntry && !inNamespace)
+			continue;
+
+		if (keyStorage != NULL && IsVendedSettingKey(keyStorage, key))
+			continue;
+
+		return keyStorage != NULL ? keyStorage : &UnknownStorage;
+	}
+
+	return NULL;
 }
 
 
@@ -1014,17 +1829,18 @@ TableRootFromLoadTableResponse(Jsonb *response)
 		JsonbGetOptionalString(response, 2, "metadata", "location");
 
 	if (tableLocation != NULL && tableLocation[0] != '\0')
-		return NormalizeS3Prefix(tableLocation);
+		return NormalizeScopePrefix(S3URLFromHadoopScheme(tableLocation));
 
 	char	   *metadataFile =
 		JsonbGetOptionalString(response, 1, "metadata-location");
 
-	return TableRootFromMetadataLocation(metadataFile);
+	return TableRootFromMetadataLocation(S3URLFromHadoopScheme(metadataFile));
 }
 
 
 /*
- * ResolveVendedScope decides what S3 prefix a vended credential covers.
+ * ResolveVendedScope decides what storage prefix a vended credential
+ * covers.
  *
  * The storage-credential's own prefix is the catalog's declared scope,
  * and is preferred: it covers external tables whose data lives outside
@@ -1046,7 +1862,7 @@ ResolveVendedScope(const char *scopePrefix, char *tableRoot)
 	if (scopePrefix == NULL || scopePrefix[0] == '\0')
 		return tableRoot;
 
-	char	   *normScope = NormalizeS3Prefix(scopePrefix);
+	char	   *normScope = S3URLFromHadoopScheme(NormalizeScopePrefix(scopePrefix));
 
 	if (tableRoot == NULL ||
 		strncmp(normScope, tableRoot, strlen(tableRoot)) == 0)
@@ -1057,9 +1873,9 @@ ResolveVendedScope(const char *scopePrefix, char *tableRoot)
 
 
 /*
- * ExtractVendedCredentials parses S3 vended credentials from a REST
- * catalog loadTable response body, returning one VendedCredentials per
- * scope the catalog vended for.
+ * ExtractVendedCredentials parses vended credentials -- S3 keys or an
+ * Azure SAS token -- from a REST catalog loadTable response body,
+ * returning one VendedCredentials per scope the catalog vended for.
  *
  * Two response shapes are supported: the newer "storage-credentials"
  * array, each element carrying its own "prefix" and "config", and the
@@ -1072,16 +1888,29 @@ ResolveVendedScope(const char *scopePrefix, char *tableRoot)
  * are skipped: DuckDB selects one secret per path, so a second one at
  * the same scope could only shadow the first.
  *
+ * A credential the catalog vended that pg_lake cannot use is reported
+ * with a WARNING; see UnusableVendedCredential for how one is told apart
+ * from a setting.  Passing over it quietly is the worst outcome
+ * available: the table does not fail here but falls back to whatever
+ * secret pgduck_server was configured with, which is scoped and expires
+ * on its own terms rather than the catalog's, so the table either fails
+ * much later at scan time or reads with access the catalog never
+ * granted.  A backend warns about a table once; see FirstVendedReport.
+ *
  * Returns NIL when the response carries no usable credential.
  */
 static List *
-ExtractVendedCredentials(Jsonb *response, RestCatalogOptions * opts)
+ExtractVendedCredentials(Jsonb *response, RestCatalogOptions * opts,
+						 const char *restCatalogName,
+						 const char *namespaceName,
+						 const char *relationName)
 {
 	if (response == NULL)
 		return NIL;
 
 	char	   *tableRoot = TableRootFromLoadTableResponse(response);
 	List	   *credentials = NIL;
+	const		VendedStorage *unusable = NULL;
 	List	   *elements =
 		JsonbGetArrayElementObjects(response, "storage-credentials",
 									"config", "prefix");
@@ -1103,16 +1932,24 @@ ExtractVendedCredentials(Jsonb *response, RestCatalogOptions * opts)
 	foreach(elementCell, elements)
 	{
 		JsonbArrayElement *element = lfirst(elementCell);
+		char	   *scope = ResolveVendedScope(element->stringValue, tableRoot);
+		const		VendedStorage *storage = NULL;
 		VendedCredentials *creds =
-			ParseVendedCredsFromConfig(element->object, NULL, opts->serverOid);
+			ParseVendedCredsFromConfig(element->object, NULL, scope,
+									   opts->serverOid, &storage);
 
 		if (creds == NULL)
+		{
+			if (unusable == NULL)
+				unusable = UnusableVendedCredential(element->object, NULL,
+													storage, true);
 			continue;
+		}
 
-		if (creds->region == NULL)
+		if (creds->provider == VENDED_STORAGE_S3 && creds->region == NULL)
 			creds->region = tableRegion;
 
-		creds->scope = ResolveVendedScope(element->stringValue, tableRoot);
+		creds->scope = scope;
 
 		ListCell   *takenCell = NULL;
 		bool		scopeTaken = false;
@@ -1133,23 +1970,100 @@ ExtractVendedCredentials(Jsonb *response, RestCatalogOptions * opts)
 			credentials = lappend(credentials, creds);
 	}
 
-	if (credentials != NIL)
-		return credentials;
-
-	/* Fall back to the legacy top-level "config" map. */
-	VendedCredentials *legacyCreds =
-		ParseVendedCredsFromConfig(response, "config", opts->serverOid);
-
-	if (legacyCreds == NULL)
+	if (credentials == NIL)
 	{
-		elog(DEBUG2, "REST catalog loadTable response did not contain "
-			 "vended S3 credentials");
-		return NIL;
+		/* Fall back to the legacy top-level "config" map. */
+		char	   *legacyScope = ResolveVendedScope(NULL, tableRoot);
+		const		VendedStorage *storage = NULL;
+		VendedCredentials *legacyCreds =
+			ParseVendedCredsFromConfig(response, "config", legacyScope,
+									   opts->serverOid, &storage);
+
+		if (legacyCreds != NULL)
+		{
+			legacyCreds->scope = legacyScope;
+			credentials = list_make1(legacyCreds);
+		}
+		else if (unusable == NULL)
+			unusable = UnusableVendedCredential(response, "config", storage,
+												false);
 	}
 
-	legacyCreds->scope = ResolveVendedScope(NULL, tableRoot);
+	if (unusable != NULL)
+	{
+		char	   *identity = BuildVendedCredentialsIdentity(restCatalogName,
+															  namespaceName,
+															  relationName);
+		char	   *reportKey = psprintf("unusable/%u/%u/%s", opts->serverOid,
+										 opts->userMappingOid, identity);
+		bool		firstReport = FirstVendedReport(reportKey);
 
-	return list_make1(legacyCreds);
+		if (firstReport)
+			LogCatalogUnusableVendedCredentials(opts, unusable->name);
+
+		ereport(firstReport ? WARNING : DEBUG2,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("ignoring vended credentials for %s", unusable->name),
+				 errdetail("%s  This table falls back to the credentials "
+						   "pgduck_server is already configured with, whose "
+						   "scope and lifetime may differ from the ones the "
+						   "catalog vended.", unusable->requirement),
+				 errhint("Configure a secret in pgduck_server for this "
+						 "table's storage location.")));
+	}
+	else if (credentials == NIL)
+	{
+		char	   *identity = BuildVendedCredentialsIdentity(restCatalogName,
+															  namespaceName,
+															  relationName);
+		char	   *reportKey = psprintf("none/%u/%u/%s", opts->serverOid,
+										 opts->userMappingOid, identity);
+
+		if (FirstVendedReport(reportKey))
+			LogCatalogNoVendedCredentials(opts);
+
+		elog(DEBUG2, "REST catalog loadTable response did not contain "
+			 "usable vended credentials");
+	}
+
+	if (credentials != NIL)
+		CountVendedCredentials(opts, VENDED_CREDENTIALS_VENDED);
+	else if (unusable != NULL)
+		CountVendedCredentials(opts, VENDED_CREDENTIALS_UNUSABLE);
+	else
+		CountVendedCredentials(opts, VENDED_CREDENTIALS_NONE);
+
+	return credentials;
+}
+
+
+/*
+ * FirstVendedReport returns whether this backend is yet to warn about the
+ * problem reportKey names, and records that it now has.  A read-only table
+ * is loaded from the catalog more than once per statement, so a problem
+ * with what is vended for it would otherwise be reported on every load;
+ * the caller reports the repeats at DEBUG2.
+ */
+static bool
+FirstVendedReport(const char *reportKey)
+{
+	ListCell   *reportedCell = NULL;
+
+	foreach(reportedCell, ReportedVendedProblems)
+	{
+		if (strcmp(lfirst(reportedCell), reportKey) == 0)
+			return false;
+	}
+
+	InitVendedCredsCacheIfNeeded();
+
+	MemoryContext oldContext = MemoryContextSwitchTo(VendedCredsCacheCtx);
+
+	ReportedVendedProblems = lappend(ReportedVendedProblems,
+									 pstrdup(reportKey));
+	MemoryContextSwitchTo(oldContext);
+
+	return true;
 }
 
 
@@ -1194,6 +2108,7 @@ InvalidateVendedCredentialsCache(void)
 
 	MemoryContextReset(VendedCredsCacheCtx);
 	VendedCredsCache = NULL;
+	ReportedVendedProblems = NIL;
 }
 
 
@@ -1243,14 +2158,8 @@ LookupVendedCredentialsInCache(Oid serverOid,
 		/*
 		 * Evict the stale entry so a fresh loadTable can repopulate it and
 		 * the cache does not grow with dead entries in long-lived backends.
-		 * Removing the entry only recycles the entry itself, so release what
-		 * it owns first.
 		 */
-		FreeCachedVendedCredentialsList(entry->credentials);
-		entry->credentials = NIL;
-		pfree(entry->identity);
-		entry->identity = NULL;
-		hash_search(VendedCredsCache, &cacheKey, HASH_REMOVE, NULL);
+		RemoveVendedCredentialsCacheEntry(entry);
 		return NIL;
 	}
 
@@ -1259,9 +2168,63 @@ LookupVendedCredentialsInCache(Oid serverOid,
 
 
 /*
+ * ForgetVendedCredentialsInCache evicts the table's cached credentials once
+ * the catalog answers a loadTable for it without any.  Credentials vended
+ * earlier may still work until they expire, but the catalog no longer
+ * delegates access to the table (say, because it now has a row filter or
+ * column mask that a client reading its files directly would bypass), so
+ * they must not serve another scan.
+ */
+static void
+ForgetVendedCredentialsInCache(Oid serverOid,
+							   Oid userMappingOid,
+							   const char *restCatalogName,
+							   const char *namespaceName,
+							   const char *tableName)
+{
+	if (VendedCredsCache == NULL)
+		return;
+
+	char	   *identity = BuildVendedCredentialsIdentity(restCatalogName,
+														  namespaceName,
+														  tableName);
+	VendedCredentialsCacheKey cacheKey =
+		BuildVendedCredentialsCacheKey(serverOid, userMappingOid, identity);
+	bool		found = false;
+	VendedCredentialsCacheEntry *entry =
+		hash_search(VendedCredsCache, &cacheKey, HASH_FIND, &found);
+
+	if (found && entry->identity != NULL &&
+		strcmp(entry->identity, identity) == 0)
+		RemoveVendedCredentialsCacheEntry(entry);
+
+	pfree(identity);
+}
+
+
+/*
+ * RemoveVendedCredentialsCacheEntry removes an entry from the vended
+ * credentials cache.  Removing it only recycles the entry itself, so what
+ * it owns is released first.
+ */
+static void
+RemoveVendedCredentialsCacheEntry(VendedCredentialsCacheEntry * entry)
+{
+	VendedCredentialsCacheKey cacheKey = entry->key;
+
+	FreeCachedVendedCredentialsList(entry->credentials);
+	entry->credentials = NIL;
+	if (entry->identity != NULL)
+		pfree(entry->identity);
+	entry->identity = NULL;
+	hash_search(VendedCredsCache, &cacheKey, HASH_REMOVE, NULL);
+}
+
+
+/*
  * IcebergProvideStorageCredentials is the pg_lake_iceberg implementation
  * of the engine's storage-credential provider hook (installed at
- * _PG_init).  Given a relation, it resolves the vended S3 credentials
+ * _PG_init).  Given a relation, it resolves the vended credentials
  * for its REST-catalog Iceberg table and returns them as a
  * List<StorageCredential *> the engine resolver can push to
  * pgduck_server.
@@ -1287,8 +2250,10 @@ LookupVendedCredentialsInCache(Oid serverOid,
  * answer, writable tables keep reaching storage the way they do without
  * vending, and are no worse off than before.
  *
- * Returns NIL for non-REST tables, writable REST tables, when vending is
- * disabled, or when the catalog vends no credentials.
+ * Returns NIL for non-REST tables, writable REST tables, or when vending
+ * is disabled.  When the catalog answers with no credentials, it returns
+ * a single withdrawn entry scoped to the table root, for the resolver to
+ * drop every secret under it.
  */
 List *
 IcebergProvideStorageCredentials(Oid relationId)
@@ -1341,6 +2306,20 @@ IcebergProvideStorageCredentials(Oid relationId)
 									 tableName);
 
 		credentials = result.vendedCredentials;
+
+		/*
+		 * The catalog no longer vends for the table, but secrets any backend
+		 * pushed for it, for any principal, may still be in pgduck_server.
+		 */
+		if (credentials == NIL && result.tableRoot != NULL)
+		{
+			sc = palloc0(sizeof(StorageCredential));
+			sc->serverOid = opts->serverOid;
+			sc->scopePrefix = result.tableRoot;
+			sc->withdrawn = true;
+
+			return list_make1(sc);
+		}
 	}
 
 	foreach(credsCell, credentials)
@@ -1363,6 +2342,7 @@ IcebergProvideStorageCredentials(Oid relationId)
 		 * memory.
 		 */
 		sc = palloc0(sizeof(StorageCredential));
+		sc->provider = creds->provider;
 		sc->serverOid = opts->serverOid;
 
 		/*
@@ -1379,9 +2359,11 @@ IcebergProvideStorageCredentials(Oid relationId)
 			creds->secretAccessKey ? pstrdup(creds->secretAccessKey) : NULL;
 		sc->sessionToken = creds->sessionToken ? pstrdup(creds->sessionToken) : NULL;
 		sc->region = creds->region ? pstrdup(creds->region) : NULL;
-		sc->endpoint = creds->endpoint ? pstrdup(creds->endpoint) : NULL;
 		sc->urlStyle = creds->urlStyle ? pstrdup(creds->urlStyle) : NULL;
-		sc->useSsl = creds->useSsl ? pstrdup(creds->useSsl) : NULL;
+		sc->accountName = creds->accountName ? pstrdup(creds->accountName) : NULL;
+		sc->sasToken = creds->sasToken ? pstrdup(creds->sasToken) : NULL;
+		sc->blobEndpoint = creds->blobEndpoint ? pstrdup(creds->blobEndpoint) : NULL;
+		sc->dfsEndpoint = creds->dfsEndpoint ? pstrdup(creds->dfsEndpoint) : NULL;
 
 		/*
 		 * A catalog that states no expiry still needs one here.  The resolver
@@ -1402,10 +2384,42 @@ IcebergProvideStorageCredentials(Oid relationId)
 
 
 /*
+ * ErrorIfVendedCredentialsWithheld raises an error for a read-only table of
+ * the built-in catalog with horizon authentication, for the resolver to call
+ * when the catalog vended no credential for it.  Such a server has no
+ * credentials of its own for the catalog's storage, so falling back to the
+ * ones pgduck_server holds only ends in an access denied error from object
+ * storage that names the server's cloud identity instead of the table.
+ */
+void
+ErrorIfVendedCredentialsWithheld(Oid relationId)
+{
+	if (GetIcebergCatalogType(relationId) != REST_CATALOG_READ_ONLY ||
+		!RestCatalogVendingEnabledForRelation(relationId))
+		return;
+
+	RestCatalogOptions *opts = GetRestCatalogOptionsForRelation(relationId);
+
+	if (!opts->enableVendedCredentials || !opts->isBuiltin ||
+		opts->authType != REST_CATALOG_AUTH_TYPE_HORIZON)
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+			 errmsg("the REST catalog did not provide storage credentials for table \"%s.%s.%s\"",
+					GetRestCatalogName(relationId),
+					GetRestCatalogNamespace(relationId),
+					GetRestCatalogTableName(relationId)),
+			 errdetail("This server can read the table's files only with credentials from the catalog.")));
+}
+
+
+/*
 * CreateNamespaceOnRestCatalog creates a namespace on the rest catalog. On any failure,
-* an error is raised.
+* an error is raised. Returns the created namespace's "location" property
+* when the response includes one, else NULL.
 */
-static void
+static char *
 CreateNamespaceOnRestCatalog(RestCatalogOptions * opts, const char *catalogName, const char *namespaceName)
 {
 	/* POST create */
@@ -1431,15 +2445,20 @@ CreateNamespaceOnRestCatalog(RestCatalogOptions * opts, const char *catalogName,
 
 	char	   *postUrl =
 		psprintf(REST_CATALOG_NAMESPACE, opts->baseUri,
-				 URLEncodePath(catalogName));
+				 URLEncodePrefix(catalogName));
 
-	HttpResult	httpResult = SendRequestToRestCatalog(opts, HTTP_POST, postUrl, body.data,
+	HttpResult	httpResult = SendRequestToRestCatalog(opts, REST_CATALOG_OP_CREATE_NAMESPACE, HTTP_POST, postUrl, body.data,
 													  PostHeadersWithAuth(opts));
 
 	if (httpResult.status != 200)
 	{
-		ReportHTTPError(httpResult, ERROR);
+		ReportHTTPError(httpResult, ERROR, REST_CATALOG_OP_CREATE_NAMESPACE,
+						catalogName, namespaceName, NULL);
 	}
+
+	if (httpResult.body == NULL || *httpResult.body == '\0')
+		return NULL;
+	return JsonbGetOptionalStringByPath(httpResult.body, 2, "properties", "location");
 }
 
 
@@ -1519,9 +2538,13 @@ GetRestCatalogNamespace(Oid relationId)
 /*
  * Returns the catalog name to use for REST API calls.
  *
- * Writable tables always use the current database name so that a
- * subsequent ALTER SERVER ? ADD/SET catalog_name cannot silently
- * re-route an existing table to a different REST namespace.
+ * Writable tables use the catalog_name stored in their options at CREATE
+ * TABLE: a prefix the user gave (or pg_dump replayed) is stored as given,
+ * and a resolved one only when it differs from the database name (see
+ * ResolveWritableRestCatalogName).  Tables without it use the current
+ * database name, as they always have.  The value is fixed at CREATE and
+ * cannot be changed with ALTER, so a later ALTER SERVER ... catalog_name
+ * cannot silently re-route an existing table.
  *
  * Read-only tables always have catalog_name baked into their table
  * options at CREATE TABLE time (inherited from the server option or
@@ -1535,14 +2558,14 @@ GetRestCatalogName(Oid relationId)
 	Assert(catalogType == REST_CATALOG_READ_ONLY ||
 		   catalogType == REST_CATALOG_READ_WRITE);
 
-	if (catalogType == REST_CATALOG_READ_WRITE)
-		return get_database_name(MyDatabaseId);
-
 	ForeignTable *foreignTable = GetForeignTable(relationId);
 	char	   *catalogName = GetStringOption(foreignTable->options, "catalog_name", false);
 
 	if (catalogName != NULL)
 		return catalogName;
+
+	if (catalogType == REST_CATALOG_READ_WRITE)
+		return get_database_name(MyDatabaseId);
 
 	elog(ERROR, "catalog_name missing on read-only REST catalog table %u", relationId);
 }

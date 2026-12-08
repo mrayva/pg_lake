@@ -44,7 +44,10 @@ typedef enum NotShippableReason
 	NOT_SHIPPABLE_SQL_UNNEST_GROUP_BY_OR_WINDOW,
 	NOT_SHIPPABLE_INFINITE_CONST_VALUE,
 	NOT_SHIPPABLE_NAN_CONST_VALUE,
-	NOT_SHIPPABLE_SQL_JSON_EXPRESSION
+	NOT_SHIPPABLE_SQL_JSON_EXPRESSION,
+	NOT_SHIPPABLE_MIXED_QUERY_ENGINES,
+	NOT_SHIPPABLE_MIXED_QUERY_ENGINE_USERS,
+	NOT_SHIPPABLE_TEXT_CAST
 }			NotShippableReason;
 
 
@@ -58,6 +61,7 @@ typedef struct NotShippableObject
 extern bool is_builtin(Oid objectId);
 extern bool is_shippable(Oid objectId, Oid classId, Node *expr);
 extern bool is_non_shippable_udt_context(Node *node);
+extern Oid	GetIOCastNestedType(CoerceViaIO *coerceExpr);
 extern bool IsGDALGeometryVar(Var *var, List *rtable);
 extern PGDLLEXPORT const char *GetNotShippableDescription(NotShippableReason reason, Oid classId, Oid objectId);
 extern PGDLLEXPORT HTAB *CollectNotShippableObjects(Node *node);

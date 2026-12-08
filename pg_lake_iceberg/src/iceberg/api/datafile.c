@@ -21,9 +21,11 @@
 #include "libpq-fe.h"
 #include "miscadmin.h"
 
+#include "pg_extension_base/pg_compat.h"
 #include "pg_lake/extensions/pg_lake_iceberg.h"
 #include "pg_lake/iceberg/api/datafile.h"
 #include "pg_lake/iceberg/api/snapshot.h"
+#include "pg_lake/iceberg/catalog_log.h"
 
 
 /*
@@ -116,8 +118,27 @@ FetchAllDataAndDeleteFilesFromCurrentSnapshot(IcebergTableMetadata * metadata, L
 
 	IcebergSnapshot *snapshot = GetCurrentSnapshot(metadata, true);
 
-	*dataFiles = FetchDataFilesFromSnapshot(snapshot, IsManifestOfFileContentAdd, IsManifestEntryStatusScannable, NULL);
-	*deleteFiles = FetchDataFilesFromSnapshot(snapshot, IsManifestOfFileContentDeletes, IsManifestEntryStatusScannable, NULL);
+	/* Read the manifest list once and retain its sequence/spec context. */
+	foreach_ptr(IcebergManifest, manifest, FetchManifestsFromSnapshot(snapshot, NULL))
+	{
+		if (manifest->sequence_number > snapshot->sequence_number)
+			ereport(ERROR, (errmsg("invalid Iceberg manifest sequence number in %s", manifest->manifest_path)));
+		List	   *files = FetchDataFilesFromManifest(manifest, false,
+													   IsManifestEntryStatusScannable, NULL);
+
+		foreach_ptr(DataFile, file, files)
+		{
+			if ((manifest->content == ICEBERG_MANIFEST_FILE_CONTENT_DATA) !=
+				(file->content == ICEBERG_DATA_FILE_CONTENT_DATA))
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_EXCEPTION),
+						 errmsg("Iceberg manifest content does not match file \"%s\"", file->file_path)));
+		}
+		if (manifest->content == ICEBERG_MANIFEST_FILE_CONTENT_DATA)
+			*dataFiles = list_concat(*dataFiles, files);
+		else
+			*deleteFiles = list_concat(*deleteFiles, files);
+	}
 }
 
 /*
@@ -138,6 +159,7 @@ FetchAllDataAndDeleteFilePathsFromCurrentSnapshot(IcebergTableMetadata * metadat
 	{
 		DataFile   *dataFile = lfirst(dataFileCell);
 
+		ErrorIfDataFileNotParquet(dataFile);
 		*dataFilePaths = lappend(*dataFilePaths, pstrdup(dataFile->file_path));
 	}
 
@@ -147,8 +169,60 @@ FetchAllDataAndDeleteFilePathsFromCurrentSnapshot(IcebergTableMetadata * metadat
 	{
 		DataFile   *deleteFile = lfirst(deleteFileCell);
 
+		ErrorIfDataFileNotParquet(deleteFile);
 		*deleteFilePaths = lappend(*deleteFilePaths, pstrdup(deleteFile->file_path));
 	}
+}
+
+
+/*
+ * ErrorIfDataFileNotParquet refuses a data or position delete file that is
+ * not Parquet, which DuckDB would fail on as malformed Parquet.  Other
+ * engines can also write these files in ORC or Avro, and Iceberg v3 writes
+ * position deletes as deletion vectors in Puffin files; refusing those is
+ * the difference between a clear failure and returning rows the table
+ * considers deleted.
+ *
+ * Only call it for a file a read is about to open: a table rewritten from
+ * ORC to Parquet, or compacted to drop its deletion vectors, still lists the
+ * old files as deleted entries until its next commit, and pruning can skip
+ * the files of another format altogether.  An equality delete file is
+ * checked where it is applied.
+ */
+void
+ErrorIfDataFileNotParquet(DataFile * dataFile)
+{
+	if (dataFile->content == ICEBERG_DATA_FILE_CONTENT_EQUALITY_DELETES ||
+		dataFile->file_format == NULL ||
+		pg_strcasecmp(dataFile->file_format, "PARQUET") == 0)
+		return;
+
+	if (dataFile->content == ICEBERG_DATA_FILE_CONTENT_POSITION_DELETES &&
+		pg_strcasecmp(dataFile->file_format, "PUFFIN") == 0)
+	{
+		LogCatalogUnsupportedFeature(CATALOG_LOG_FEATURE_DELETION_VECTORS);
+
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pg_lake_iceberg: deletion vectors are not supported"),
+				 errdetail("Table references the Puffin deletion vector \"%s\".",
+						   dataFile->file_path),
+				 errhint("Deletion vectors are an Iceberg v3 feature; rewrite "
+						 "the table's data files with their deletes applied "
+						 "to read it.")));
+	}
+
+	LogCatalogUnsupportedFeature(CATALOG_LOG_FEATURE_FILE_FORMAT);
+
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("pg_lake_iceberg: %s files are not supported",
+					dataFile->file_format),
+			 errdetail("Table references the %s file \"%s\".",
+					   dataFile->file_format, dataFile->file_path),
+			 errhint("pg_lake reads Iceberg data and delete files in "
+					 "Parquet only; rewrite the table's files as Parquet "
+					 "to read it.")));
 }
 
 /*
@@ -165,7 +239,14 @@ FetchDataFilesFromManifest(IcebergManifest * manifest, bool pathOnly, ManifestEn
 				 errmsg("manifest is NULL")));
 	}
 
-	List	   *manifestEntries = FetchManifestEntriesFromManifest(manifest, manifestEntryPredicateFn);
+	/*
+	 * With pathOnly, entries carry just the status, sequence numbers, content
+	 * and path, so the manifest entry predicate may look at nothing else. A
+	 * data file predicate may look at any field, so it needs full entries.
+	 */
+	List	   *manifestEntries = pathOnly && dataFilePredicateFn == NULL
+		? FetchManifestEntryPathsFromManifest(manifest, manifestEntryPredicateFn)
+		: FetchManifestEntriesFromManifest(manifest, manifestEntryPredicateFn);
 
 	List	   *dataFiles = NIL;
 
@@ -174,6 +255,25 @@ FetchDataFilesFromManifest(IcebergManifest * manifest, bool pathOnly, ManifestEn
 	foreach(manifestEntryCell, manifestEntries)
 	{
 		IcebergManifestEntry *manifestEntry = lfirst(manifestEntryCell);
+
+		/* File sequence numbers describe file creation, not delete ordering. */
+		if (!manifestEntry->has_sequence_number &&
+			manifestEntry->status == ICEBERG_MANIFEST_ENTRY_STATUS_EXISTING)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_EXCEPTION),
+					 errmsg("missing data sequence number for existing file \"%s\"",
+							manifestEntry->data_file.file_path)));
+
+		DataFile   *file = &manifestEntry->data_file;
+
+		file->data_sequence_number = manifestEntry->has_sequence_number ?
+			manifestEntry->sequence_number : manifest->sequence_number;
+		file->partition_spec_id = manifest->partition_spec_id;
+		if (file->data_sequence_number < 0 || manifest->sequence_number < 0 ||
+			file->data_sequence_number > manifest->sequence_number)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_EXCEPTION),
+					 errmsg("invalid data sequence number for file \"%s\"", file->file_path)));
 
 		if (dataFilePredicateFn == NULL || dataFilePredicateFn(&manifestEntry->data_file))
 		{

@@ -19,6 +19,7 @@
 
 #include "postgres.h"
 #include "access/hash.h"
+#include "access/xact.h"
 #include "pg_lake/rest_catalog/rest_catalog.h"
 
 typedef struct TableMetadataOperationTracker
@@ -26,12 +27,21 @@ typedef struct TableMetadataOperationTracker
 	Oid			relationId;
 
 	bool		relationCreated;
+	char	   *stagedTableUuid;
 	bool		relationAltered;
 	bool		relationPartitionByChanged;
 	bool		relationDataFileChanged;
 	bool		relationManifestMergeRequested;
 	bool		relationSnapshotExpirationRequested;
 	bool		relationDataFilesRemoveAllSeen;
+
+	/*
+	 * Set when a single data file was removed from the relation, by a DELETE,
+	 * an UPDATE or a rewrite. The commit-time diff needs the last pushed
+	 * metadata only to find such files, so a transaction that never set this
+	 * can build its operations from the catalog alone.
+	 */
+	bool		relationDataFileRemoveSeen;
 
 	/*
 	 * Number of single-file data-file operations recorded for this relation
@@ -51,6 +61,7 @@ typedef struct TableMetadataOperationTracker
 }			TableMetadataOperationTracker;
 
 extern PGDLLEXPORT int CommitTimeCatalogAnalyzeThreshold;
+extern PGDLLEXPORT bool EnableAppendOnlyCommitFastPath;
 
 extern PGDLLEXPORT void ConsumeTrackedIcebergMetadataChanges(bool isVerbose);
 extern PGDLLEXPORT void PostAllRestCatalogRequests(void);
@@ -64,3 +75,7 @@ extern PGDLLEXPORT bool HasAnyTrackedIcebergMetadataChanges(void);
 extern PGDLLEXPORT bool IsIcebergTableCreatedInCurrentTransaction(Oid relation);
 extern PGDLLEXPORT void BindRelationToXactRestCatalog(Oid relationId);
 extern PGDLLEXPORT void RegisterRestCatalogXactCaptureCallback(void);
+extern PGDLLEXPORT void IcebergMetadataSubXactCallback(SubXactEvent event,
+													   SubTransactionId mySubid,
+													   SubTransactionId parentSubid, void *arg);
+extern PGDLLEXPORT void RecordRestCatalogStagedTable(Oid relationId, const char *uuid);

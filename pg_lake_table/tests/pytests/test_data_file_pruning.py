@@ -521,7 +521,9 @@ def test_pruning_for_edge_cases(
     pg_conn.commit()
 
 
-def test_pruning_for_null_values(s3, pg_conn, extension, with_default_location):
+def test_pruning_for_null_values(
+    s3, pg_conn, extension, with_default_location, create_helper_functions
+):
     explain_prefix = "EXPLAIN (analyze, verbose, format json) "
 
     # Create table and insert rows
@@ -597,7 +599,9 @@ def test_pruning_for_null_values(s3, pg_conn, extension, with_default_location):
     pg_conn.commit()
 
 
-def test_pruning_for_complex_filters(s3, pg_conn, extension, with_default_location):
+def test_pruning_for_complex_filters(
+    s3, pg_conn, extension, with_default_location, create_helper_functions
+):
     explain_prefix = "EXPLAIN (analyze, verbose, format json) "
 
     # Create table and insert rows
@@ -729,7 +733,9 @@ def test_pruning_for_complex_filters(s3, pg_conn, extension, with_default_locati
     pg_conn.commit()
 
 
-def test_pruning_for_non_ascii_chars(s3, pg_conn, extension, with_default_location):
+def test_pruning_for_non_ascii_chars(
+    s3, pg_conn, extension, with_default_location, create_helper_functions
+):
     explain_prefix = "EXPLAIN (analyze, verbose, format json) "
 
     # Create table and insert rows
@@ -782,7 +788,9 @@ def test_pruning_for_non_ascii_chars(s3, pg_conn, extension, with_default_locati
     pg_conn.commit()
 
 
-def test_pruning_with_add_drop_column(s3, pg_conn, extension, with_default_location):
+def test_pruning_with_add_drop_column(
+    s3, pg_conn, extension, with_default_location, create_helper_functions
+):
     explain_prefix = "EXPLAIN (analyze, verbose, format json) "
 
     # Create table and insert rows
@@ -837,7 +845,9 @@ def test_pruning_with_add_drop_column(s3, pg_conn, extension, with_default_locat
     pg_conn.commit()
 
 
-def test_pruning_for_prepared_statement(s3, pg_conn, extension, with_default_location):
+def test_pruning_for_prepared_statement(
+    s3, pg_conn, extension, with_default_location, create_helper_functions
+):
     explain_prefix = "EXPLAIN (analyze, verbose, format json) "
 
     # Create table and insert rows
@@ -976,7 +986,7 @@ def test_pruning_deletes(s3, pg_conn, extension, with_default_location):
     create_table_sql = f"""
         CREATE SCHEMA test_pruning_deletes;
         CREATE TABLE test_pruning_deletes.tbl (
-            col1 INT
+            col1 INT NOT NULL
         ) USING iceberg WITH (autovacuum_enabled='False');
 
         -- range of values
@@ -1130,6 +1140,282 @@ def test_pruning_deletes(s3, pg_conn, extension, with_default_location):
     pg_conn.commit()
 
 
+def test_pruning_deletes_with_nulls(s3, pg_conn, extension, with_default_location):
+    explain_prefix = "EXPLAIN (verbose, format json) "
+
+    run_command(
+        """
+        CREATE SCHEMA test_pruning_deletes_nulls;
+        CREATE TABLE test_pruning_deletes_nulls.tbl (
+            col1 INT
+        ) USING iceberg WITH (autovacuum_enabled='False');
+
+        -- min/max of the non-NULL values match, but the file also has a NULL
+        INSERT INTO test_pruning_deletes_nulls.tbl VALUES (1), (NULL);
+        INSERT INTO test_pruning_deletes_nulls.tbl VALUES (2), (3), (NULL);
+
+        CREATE VIEW test_pruning_deletes_nulls.positive AS
+        SELECT * FROM test_pruning_deletes_nulls.tbl WHERE col1 > 0;
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    # column stats cannot prove that all rows match, so files must be scanned
+    results = run_query(
+        f"{explain_prefix} delete from test_pruning_deletes_nulls.tbl where col1 = 1",
+        pg_conn,
+    )
+    assert int(fetch_data_files_used(results)) == 1
+    assert int(fetch_data_files_skipped(results)) == 0
+
+    results = run_query(
+        f"{explain_prefix} delete from test_pruning_deletes_nulls.tbl where col1 > 0",
+        pg_conn,
+    )
+    assert int(fetch_data_files_used(results)) == 2
+    assert int(fetch_data_files_skipped(results)) == 0
+
+    run_command("delete from test_pruning_deletes_nulls.tbl where col1 = 1", pg_conn)
+    run_command("delete from test_pruning_deletes_nulls.positive", pg_conn)
+    pg_conn.commit()
+
+    results = run_query(
+        "select count(*), count(col1) from test_pruning_deletes_nulls.tbl", pg_conn
+    )
+    assert results[0][0] == 2
+    assert results[0][1] == 0
+
+    # the remaining files are all NULL, so they have no bounds to prove that
+    # every row matches IS NULL, and have to be scanned
+    results = run_query(
+        f"{explain_prefix} delete from test_pruning_deletes_nulls.tbl where col1 is null",
+        pg_conn,
+    )
+    assert int(fetch_data_files_used(results)) == 2
+    assert int(fetch_data_files_skipped(results)) == 0
+
+    run_command(
+        "delete from test_pruning_deletes_nulls.tbl where col1 is null", pg_conn
+    )
+    pg_conn.commit()
+
+    results = run_query("select count(*) from test_pruning_deletes_nulls.tbl", pg_conn)
+    assert results[0][0] == 0
+
+    run_command("DROP SCHEMA test_pruning_deletes_nulls CASCADE", pg_conn)
+    pg_conn.commit()
+
+
+def test_pruning_deletes_with_null_counts(
+    s3, pg_conn, superuser_conn, extension, with_default_location
+):
+    """
+    A nullable column can prove that every row of a file matches when the
+    file records no NULLs for it, which is what makes expiring old rows by
+    a timestamp cheap. Files with NULLs, or without a known null count, are
+    still scanned.
+    """
+    explain_prefix = "EXPLAIN (verbose, format json) "
+
+    run_command(
+        """
+        CREATE SCHEMA test_pruning_null_counts;
+        CREATE TABLE test_pruning_null_counts.events (
+            ts timestamptz, val int
+        ) USING iceberg WITH (autovacuum_enabled='False');
+
+        -- one file per day, the val column has NULLs in every file
+        INSERT INTO test_pruning_null_counts.events
+        SELECT '2026-01-01'::timestamptz + i * interval '1 minute',
+               CASE WHEN i % 10 = 0 THEN NULL ELSE i END
+        FROM generate_series(0, 1439) i;
+        INSERT INTO test_pruning_null_counts.events
+        SELECT '2026-01-02'::timestamptz + i * interval '1 minute',
+               CASE WHEN i % 10 = 0 THEN NULL ELSE i END
+        FROM generate_series(0, 1439) i;
+        INSERT INTO test_pruning_null_counts.events
+        SELECT '2026-01-03'::timestamptz + i * interval '1 minute',
+               CASE WHEN i % 10 = 0 THEN NULL ELSE i END
+        FROM generate_series(0, 1439) i;
+
+        -- a file of the same day with a NULL ts
+        INSERT INTO test_pruning_null_counts.events
+        VALUES ('2026-01-01 12:00', 1), (NULL, 2);
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    expire = "delete from test_pruning_null_counts.events where ts < '2026-01-03'"
+
+    # the two older files have no NULL ts and are removed without a scan;
+    # the newest cannot match, and the file with a NULL ts is scanned
+    results = run_query(f"{explain_prefix} {expire}", pg_conn)
+    assert int(fetch_data_files_used(results)) == 1
+    assert int(fetch_data_files_skipped(results)) == 2
+
+    # a NULL in another column does not matter
+    results = run_query(
+        f"{explain_prefix} delete from test_pruning_null_counts.events "
+        "where ts >= '2026-01-03'",
+        pg_conn,
+    )
+    assert int(fetch_data_files_used(results)) == 0
+    assert int(fetch_data_files_skipped(results)) == 1
+
+    # but a filter on that column has to scan the files with a NULL val;
+    # only the small file, whose val has none, is a full match
+    results = run_query(
+        f"{explain_prefix} delete from test_pruning_null_counts.events "
+        "where val >= 0",
+        pg_conn,
+    )
+    assert int(fetch_data_files_used(results)) == 3
+    assert int(fetch_data_files_skipped(results)) == 1
+
+    run_command(expire, pg_conn)
+    pg_conn.commit()
+
+    results = run_query(
+        "select count(*), count(ts), min(ts) from test_pruning_null_counts.events",
+        pg_conn,
+    )
+    assert results[0][0] == 1440 + 1
+    assert results[0][1] == 1440
+    assert str(results[0][2]).startswith("2026-01-03")
+
+    # an UPDATE on a file that is a full match still updates every row
+    run_command(
+        "update test_pruning_null_counts.events set val = 0 "
+        "where ts >= '2026-01-03'",
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    results = run_query(
+        "select count(*), count(val), sum(val) from test_pruning_null_counts.events",
+        pg_conn,
+    )
+    assert tuple(results[0]) == (1441, 1441, 2)
+
+    run_command("DROP SCHEMA test_pruning_null_counts CASCADE", pg_conn)
+    pg_conn.commit()
+
+
+def test_pruning_deletes_without_null_counts(
+    s3, pg_conn, superuser_conn, extension, with_default_location
+):
+    """
+    Files written before null counts were recorded have none in the catalog.
+    Their bounds must not prove a full match on a nullable column, even when
+    the file in fact has no NULLs, and a file that does have NULLs keeps its
+    NULL rows.
+    """
+    explain_prefix = "EXPLAIN (verbose, format json) "
+
+    run_command(
+        """
+        CREATE SCHEMA test_pruning_no_null_counts;
+        CREATE TABLE test_pruning_no_null_counts.tbl (
+            col1 int
+        ) USING iceberg WITH (autovacuum_enabled='False');
+
+        INSERT INTO test_pruning_no_null_counts.tbl VALUES (1), (2);
+        INSERT INTO test_pruning_no_null_counts.tbl VALUES (1), (NULL);
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    results = run_query(
+        f"{explain_prefix} delete from test_pruning_no_null_counts.tbl where col1 > 0",
+        pg_conn,
+    )
+    assert int(fetch_data_files_used(results)) == 1
+    assert int(fetch_data_files_skipped(results)) == 1
+
+    # make the files look like they predate null counts; only the catalog
+    # changes, which the heavy asserts would report as out of sync with the
+    # manifest, so the DELETE below runs without them
+    run_command(
+        """
+        UPDATE lake_table.data_file_column_stats SET null_count = NULL
+        WHERE table_name = 'test_pruning_no_null_counts.tbl'::regclass
+        """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    results = run_query(
+        f"{explain_prefix} delete from test_pruning_no_null_counts.tbl where col1 > 0",
+        pg_conn,
+    )
+    assert int(fetch_data_files_used(results)) == 2
+    assert int(fetch_data_files_skipped(results)) == 0
+    pg_conn.commit()
+
+    run_command(
+        """
+        SET LOCAL pg_lake_engine.enable_heavy_asserts TO off;
+        delete from test_pruning_no_null_counts.tbl where col1 > 0;
+        """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    results = run_query(
+        "select count(*), count(col1) from test_pruning_no_null_counts.tbl", pg_conn
+    )
+    assert tuple(results[0]) == (1, 0)
+
+    run_command("DROP SCHEMA test_pruning_no_null_counts CASCADE", pg_conn)
+    pg_conn.commit()
+
+
+def test_pruning_deletes_with_null_partition(
+    s3, pg_conn, extension, with_default_location
+):
+    explain_prefix = "EXPLAIN (verbose, format json) "
+
+    run_command(
+        """
+        CREATE SCHEMA test_pruning_deletes_null_part;
+        CREATE TABLE test_pruning_deletes_null_part.tbl (
+            col1 INT
+        ) USING iceberg WITH (autovacuum_enabled='False', partition_by='col1');
+
+        INSERT INTO test_pruning_deletes_null_part.tbl VALUES (1), (1);
+        INSERT INTO test_pruning_deletes_null_part.tbl VALUES (NULL), (NULL);
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    # partition bounds account for NULL partition values, so the file in
+    # partition col1 = 1 is a full match even though col1 is nullable
+    results = run_query(
+        f"{explain_prefix} delete from test_pruning_deletes_null_part.tbl where col1 = 1",
+        pg_conn,
+    )
+    assert int(fetch_data_files_used(results)) == 0
+    assert int(fetch_data_files_skipped(results)) == 1
+
+    run_command(
+        "delete from test_pruning_deletes_null_part.tbl where col1 = 1", pg_conn
+    )
+    pg_conn.commit()
+
+    results = run_query(
+        "select count(*), count(col1) from test_pruning_deletes_null_part.tbl", pg_conn
+    )
+    assert results[0][0] == 2
+    assert results[0][1] == 0
+
+    run_command("DROP SCHEMA test_pruning_deletes_null_part CASCADE", pg_conn)
+    pg_conn.commit()
+
+
 def test_pruning_deletes_trigger(s3, pg_conn, extension, with_default_location):
     explain_prefix = "EXPLAIN (verbose, format json, analyze) "
 
@@ -1183,7 +1469,9 @@ def test_pruning_deletes_trigger(s3, pg_conn, extension, with_default_location):
     pg_conn.commit()
 
 
-def test_pruning_for_joins(s3, pg_conn, extension, with_default_location):
+def test_pruning_for_joins(
+    s3, pg_conn, extension, with_default_location, create_helper_functions
+):
     explain_prefix = "EXPLAIN (analyze, verbose, format json) "
 
     # Create table and insert rows
@@ -1449,12 +1737,8 @@ def test_pruning_for_collations(
             pg_conn,
         )
 
-        # with non-default collation, do not apply pruning on internal iceberg tables
-        # external iceberg tables are unaware of the collations
-        if tbl_name == "test_table":
-            assert int(fetch_data_files_used(results)) == 2
-        else:
-            assert int(fetch_data_files_used(results)) == 1
+        # an equality compares exact values, so it prunes under any collation
+        assert int(fetch_data_files_used(results)) == 1
 
     run_command("DROP SCHEMA test_pruning_for_collations CASCADE", pg_conn)
     pg_conn.commit()

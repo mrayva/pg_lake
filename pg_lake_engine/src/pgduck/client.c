@@ -23,7 +23,9 @@
 #include "access/hash.h"
 #include "access/xact.h"
 #include "pg_lake/pgduck/client.h"
+#include "pgtime.h"
 #include "storage/latch.h"
+#include "utils/builtins.h"
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
@@ -40,6 +42,9 @@
 
 static void InitializePGDuckClient(void);
 static void SetupPgDuckConnectionHash(void);
+static PGDuckConnection * TrackPGDuckConnection(PGconn *connection,
+												const char *serverName,
+												bool releaseExternalFD);
 
 static void PGDuckClientTransactionCallback(XactEvent event, void *arg);
 static void PGDuckClientSubtransactionCallback(SubXactEvent event,
@@ -49,11 +54,23 @@ static void PGDuckClientSubtransactionCallback(SubXactEvent event,
 static uint32 ReleaseAllPGDuckConnections(SubTransactionId subTransactionId);
 static void CancelRunningCommandOnConnection(PGconn *conn);
 static bool CancelQuery(PGconn *conn);
-static bool StartCancelQuery(PGconn *conn);
+static bool StartCancelQuery(PGconn *conn, TimestampTz endtime);
 static bool FinishCancelQuery(PGconn *conn, TimestampTz endtime, bool consume_input);
 static bool WaitForLastResultWithTimeout(PGconn *conn, TimestampTz endtime,
 										 PGresult **result, bool *timed_out);
+typedef struct PGDuckTimeZoneEntry PGDuckTimeZoneEntry;
+
 static void LogPGDuckErrorClass(const char *errorClass);
+static void SetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId);
+static void EnsurePGDuckDefaultTimeZone(PGDuckConnection * pgDuckConnection);
+static bool PGDuckTimeZoneMatchesDefault(const char *timeZoneName);
+static bool TrySetPGDuckTimeZone(PGDuckConnection * pgDuckConnection,
+								 const char *timeZoneName, bool readBack);
+static const char *GetPGDuckTimeZoneName(void);
+static PGDuckTimeZoneEntry * FindRememberedPGDuckTimeZone(Oid serverId,
+														  const char *sessionZoneName);
+static void RememberPGDuckTimeZone(Oid serverId, const char *sessionZoneName,
+								   const char *engineZoneName);
 
 /* query engine settings */
 char	   *PgduckServerConninfo = DEFAULT_PGDUCK_SERVER_CONNINFO;
@@ -74,7 +91,27 @@ typedef struct PgDuckServerConnectionHashEntry
 	SubTransactionId subTransactionId;
 	PGDuckConnection pgDuckConnection;
 
+	/* opened by ConnectToExternalQueryEngine, which reserved an fd */
+	bool		releaseExternalFD;
+
 }			PgDuckServerConnectionHashEntry;
+
+/*
+ * Query engine zone to set for a session TimeZone this backend has used on a
+ * query engine. A NULL engineZoneName means the engine's default TimeZone
+ * already has the same meaning, so no SET is needed.
+ */
+struct PGDuckTimeZoneEntry
+{
+	/* foreign server of the query engine, or InvalidOid for pgduck_server */
+	Oid			serverId;
+	char	   *sessionZoneName;
+	char	   *engineZoneName;
+};
+
+static List *PGDuckTimeZoneEntries = NIL;
+static bool IsPGDuckDefaultTimeZoneKnown = false;
+static char *PGDuckDefaultTimeZone = NULL;
 
 /*
  * InitializePGDuckClient is called the first time we get a PGDuck connection
@@ -136,16 +173,11 @@ SetupPgDuckConnectionHash(void)
 PGDuckConnection *
 GetPGDuckConnection(void)
 {
-	InitializePGDuckClient();
+	char	   *errorMessage = NULL;
+	PGDuckConnection *pgDuckConnection = TryGetPGDuckConnection(&errorMessage);
 
-	PGconn	   *connection = PQconnectdb(PgduckServerConninfo);
-
-	if (PQstatus(connection) != CONNECTION_OK)
+	if (pgDuckConnection == NULL)
 	{
-		char		PG_USED_FOR_ASSERTS_ONLY *errorMessage = pstrdup(PQerrorMessage(connection));
-
-		PQfinish(connection);
-
 #ifdef USE_ASSERT_CHECKING
 		ereport(ERROR, (errmsg("could not start query engine: %s", errorMessage)));
 #else
@@ -154,6 +186,139 @@ GetPGDuckConnection(void)
 #endif
 	}
 
+	return pgDuckConnection;
+}
+
+
+/*
+ * GetPGDuckConnectionWithSessionTimeZone is like GetPGDuckConnection, but
+ * also sets the connection to the session's TimeZone. It is meant for
+ * connections that evaluate user expressions; file and metadata work does
+ * not depend on the zone and can use GetPGDuckConnection.
+ *
+ * Connections are opened for each command, so reading the setting here also
+ * covers SET LOCAL and cached plans.
+ */
+PGDuckConnection *
+GetPGDuckConnectionWithSessionTimeZone(void)
+{
+	PGDuckConnection *pgDuckConnection = GetPGDuckConnection();
+
+	PG_TRY();
+	{
+		SetPGDuckTimeZone(pgDuckConnection, InvalidOid);
+	}
+	PG_CATCH();
+	{
+		ReleasePGDuckConnection(pgDuckConnection);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	return pgDuckConnection;
+}
+
+
+/*
+ * TryGetPGDuckConnection is like GetPGDuckConnection, but returns NULL and
+ * sets *errorMessage to the libpq error when pgduck_server is not reachable.
+ */
+PGDuckConnection *
+TryGetPGDuckConnection(char **errorMessage)
+{
+	InitializePGDuckClient();
+
+	PGconn	   *connection = PQconnectdb(PgduckServerConninfo);
+
+	if (PQstatus(connection) != CONNECTION_OK)
+	{
+		*errorMessage = pstrdup(PQerrorMessage(connection));
+
+		PQfinish(connection);
+
+		return NULL;
+	}
+
+	return TrackPGDuckConnection(connection, NULL, false);
+}
+
+
+/*
+ * TryGetPGDuckConnectionWithConninfo is like TryGetPGDuckConnection, but
+ * connects to the external query engine of the given foreign server at the
+ * given conninfo.
+ *
+ * The engine may be on another host, so unlike pgduck_server's socket the
+ * connection attempt can block for long, and statement_timeout or a cancel
+ * request interrupts it.
+ */
+PGDuckConnection *
+TryGetPGDuckConnectionWithConninfo(const char *conninfo, const char *serverName,
+								   char **errorMessage)
+{
+	InitializePGDuckClient();
+
+	PGconn	   *connection = ConnectToExternalQueryEngine(conninfo);
+
+	if (connection == NULL)
+	{
+		*errorMessage = pstrdup("out of memory");
+		return NULL;
+	}
+
+	if (PQstatus(connection) != CONNECTION_OK)
+	{
+		*errorMessage = pstrdup(PQerrorMessage(connection));
+
+		DisconnectFromExternalQueryEngine(connection);
+
+		return NULL;
+	}
+
+	return TrackPGDuckConnection(connection, serverName, true);
+}
+
+
+/*
+ * SetQueryEngineTimeZone sets the session's TimeZone on a connection to the
+ * external query engine of the given foreign server, as
+ * GetPGDuckConnectionWithSessionTimeZone does for pgduck_server. Whether an
+ * engine accepted a zone is kept per engine, since one engine's answer does
+ * not hold for another.
+ */
+void
+SetQueryEngineTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId)
+{
+	SetPGDuckTimeZone(pgDuckConnection, serverId);
+}
+
+
+/*
+ * GetQueryEngineTimeZoneName returns the TimeZone that SetQueryEngineTimeZone
+ * set on the external query engine of the given foreign server for the
+ * session's TimeZone, for a new connection to ask for, or NULL if it has not
+ * set one yet. A PostgreSQL engine refuses a connection that asks for a zone
+ * that it does not know, so a connection only asks for a zone that the engine
+ * took.
+ */
+const char *
+GetQueryEngineTimeZoneName(Oid serverId)
+{
+	PGDuckTimeZoneEntry *remembered =
+		FindRememberedPGDuckTimeZone(serverId, pg_get_timezone_name(session_timezone));
+
+	return remembered != NULL ? remembered->engineZoneName : NULL;
+}
+
+
+/*
+ * TrackPGDuckConnection adds a new connection to the hash, so that it is
+ * closed when the (sub)transaction that opened it ends.
+ */
+static PGDuckConnection *
+TrackPGDuckConnection(PGconn *connection, const char *serverName,
+					  bool releaseExternalFD)
+{
 	int			connectionId = ConnectionId++;
 	bool		found = false;
 	PgDuckServerConnectionHashEntry *entry =
@@ -162,12 +327,265 @@ GetPGDuckConnection(void)
 	if (!found)
 	{
 		entry->subTransactionId = GetCurrentSubTransactionId();
+		entry->releaseExternalFD = releaseExternalFD;
 
 		entry->pgDuckConnection.conn = connection;
 		entry->pgDuckConnection.connectionId = connectionId;
+		entry->pgDuckConnection.serverName =
+			serverName != NULL ?
+			MemoryContextStrdup(PgDuckConnectionMemoryContext, serverName) : NULL;
 	}
 
 	return &entry->pgDuckConnection;
+}
+
+
+/*
+ * SetPGDuckTimeZone makes the query engine evaluate time-zone-dependent
+ * expressions in the session's TimeZone. Zones it cannot represent fall back
+ * to UTC with a WARNING.
+ *
+ * pgduck_server's default TimeZone is read once per backend so connections in
+ * a matching session TimeZone (such as UTC against Etc/UTC) skip the SET.
+ * An external query engine, of the given server, does not skip the SET for
+ * a matching default: it is reached as the remote user of a user mapping,
+ * whose default zone can differ from another's.
+ * Because pgduck_server ignores failed SET commands, and PostgreSQL rejects
+ * an unknown zone as an invalid value, non-matching zones read the setting
+ * back the first time this backend uses them on an engine and send only the
+ * SET on later connections. Both caches assume an engine's TimeZone
+ * configuration does not change during the backend's lifetime.
+ */
+static void
+SetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId)
+{
+	const char *sessionZoneName = pg_get_timezone_name(session_timezone);
+	PGDuckTimeZoneEntry *remembered = FindRememberedPGDuckTimeZone(serverId,
+																   sessionZoneName);
+
+	if (remembered != NULL)
+	{
+		if (remembered->engineZoneName != NULL)
+			TrySetPGDuckTimeZone(pgDuckConnection, remembered->engineZoneName, false);
+		return;
+	}
+
+	bool		useDefault = !OidIsValid(serverId);
+
+	if (useDefault)
+		EnsurePGDuckDefaultTimeZone(pgDuckConnection);
+
+	const char *engineZoneName = GetPGDuckTimeZoneName();
+
+	if (engineZoneName != NULL)
+	{
+		if (useDefault && PGDuckTimeZoneMatchesDefault(engineZoneName))
+		{
+			RememberPGDuckTimeZone(serverId, sessionZoneName, NULL);
+			return;
+		}
+
+		if (TrySetPGDuckTimeZone(pgDuckConnection, engineZoneName, true))
+		{
+			RememberPGDuckTimeZone(serverId, sessionZoneName, engineZoneName);
+			return;
+		}
+	}
+
+	bool		utcMatchesDefault = useDefault && PGDuckTimeZoneMatchesDefault("UTC");
+
+	if (!utcMatchesDefault || engineZoneName != NULL)
+	{
+		if ((engineZoneName != NULL && strcmp(engineZoneName, "UTC") == 0) ||
+			!TrySetPGDuckTimeZone(pgDuckConnection, "UTC", true))
+		{
+			ereport(ERROR,
+					(errmsg("could not set query engine TimeZone to UTC")));
+		}
+	}
+
+	ereport(WARNING,
+			(errmsg("query engine does not support TimeZone \"%s\", using UTC",
+					sessionZoneName),
+			 errdetail("Time-zone-dependent results on lake tables may differ "
+					   "from PostgreSQL.")));
+
+	RememberPGDuckTimeZone(serverId, sessionZoneName,
+						   utcMatchesDefault ? NULL : "UTC");
+}
+
+
+/*
+ * EnsurePGDuckDefaultTimeZone reads pgduck_server's default TimeZone on a
+ * fresh connection once per backend.
+ */
+static void
+EnsurePGDuckDefaultTimeZone(PGDuckConnection * pgDuckConnection)
+{
+	if (IsPGDuckDefaultTimeZoneKnown)
+		return;
+
+	PGresult   *result = ExecuteQueryOnPGDuckConnection(pgDuckConnection,
+														"SELECT current_setting('TimeZone')");
+
+	CheckPGDuckResult(pgDuckConnection, result);
+
+	if (PQresultStatus(result) == PGRES_TUPLES_OK &&
+		PQntuples(result) == 1 &&
+		PQnfields(result) == 1 &&
+		!PQgetisnull(result, 0, 0))
+	{
+		PGDuckDefaultTimeZone = MemoryContextStrdup(TopMemoryContext,
+													PQgetvalue(result, 0, 0));
+	}
+
+	PQclear(result);
+	IsPGDuckDefaultTimeZoneKnown = true;
+}
+
+
+/*
+ * PGDuckTimeZoneMatchesDefault returns whether timeZoneName has the same
+ * meaning as pgduck_server's default TimeZone.
+ *
+ * PostgreSQL (IANA tzdata) and DuckDB (ICU) can disagree on historical
+ * transitions of regional aliases, so only case-insensitive name matches and
+ * fixed-offset zones with the same UTC offset (such as UTC and Etc/UTC) are
+ * treated as equal.
+ */
+static bool
+PGDuckTimeZoneMatchesDefault(const char *timeZoneName)
+{
+	if (PGDuckDefaultTimeZone == NULL)
+		return false;
+
+	if (pg_strcasecmp(timeZoneName, PGDuckDefaultTimeZone) == 0)
+		return true;
+
+	pg_tz	   *targetTz = pg_tzset(timeZoneName);
+	pg_tz	   *defaultTz = pg_tzset(PGDuckDefaultTimeZone);
+	long		targetOffset = 0;
+	long		defaultOffset = 0;
+
+	return targetTz != NULL &&
+		defaultTz != NULL &&
+		pg_get_timezone_offset(targetTz, &targetOffset) &&
+		pg_get_timezone_offset(defaultTz, &defaultOffset) &&
+		targetOffset == defaultOffset;
+}
+
+
+/*
+ * TrySetPGDuckTimeZone sets the connection's TimeZone and returns whether the
+ * query engine applied it, which is only checked with readBack=true.
+ */
+static bool
+TrySetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, const char *timeZoneName,
+					 bool readBack)
+{
+	char	   *command = psprintf("SET TimeZone = %s%s",
+								   quote_literal_cstr(timeZoneName),
+								   readBack ? "; SELECT current_setting('TimeZone')" : "");
+	PGresult   *result = ExecuteQueryOnPGDuckConnection(pgDuckConnection, command);
+
+	/* PostgreSQL rejects a zone that it does not know as an invalid value */
+	if (PQresultStatus(result) == PGRES_FATAL_ERROR)
+	{
+		const char *sqlState = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+
+		if (sqlState != NULL &&
+			strcmp(sqlState, unpack_sql_state(ERRCODE_INVALID_PARAMETER_VALUE)) == 0)
+		{
+			PQclear(result);
+			return false;
+		}
+	}
+
+	CheckPGDuckResult(pgDuckConnection, result);
+
+	bool		isSet = !readBack ||
+		(PQresultStatus(result) == PGRES_TUPLES_OK &&
+		 PQntuples(result) == 1 &&
+		 PQnfields(result) == 1 &&
+		 !PQgetisnull(result, 0, 0) &&
+		 pg_strcasecmp(PQgetvalue(result, 0, 0), timeZoneName) == 0);
+
+	PQclear(result);
+
+	return isSet;
+}
+
+
+/*
+ * GetPGDuckTimeZoneName returns the name of the session's TimeZone in the
+ * query engine, or NULL if it has no equivalent there.
+ *
+ * Fixed offsets are spelled as Etc/GMT zones, because the query engine reads
+ * POSIX names such as UTC+9 with the opposite sign. Etc/GMT zones only exist
+ * for whole hours.
+ */
+static const char *
+GetPGDuckTimeZoneName(void)
+{
+	long		utcOffset = 0;
+
+	if (!pg_get_timezone_offset(session_timezone, &utcOffset))
+		return pg_get_timezone_name(session_timezone);
+
+	if (utcOffset == 0)
+		return "UTC";
+
+	if (utcOffset % SECS_PER_HOUR != 0 ||
+		utcOffset < -12 * SECS_PER_HOUR || utcOffset > 14 * SECS_PER_HOUR)
+		return NULL;
+
+	/* Etc/GMT names use the POSIX sign, so Etc/GMT-9 is 9 hours east of UTC */
+	return psprintf("Etc/GMT%+ld", -utcOffset / SECS_PER_HOUR);
+}
+
+
+/*
+ * FindRememberedPGDuckTimeZone returns the cached entry for the given session
+ * TimeZone on the query engine of the given server in this backend, or NULL
+ * if it has not been used there yet.
+ */
+static PGDuckTimeZoneEntry *
+FindRememberedPGDuckTimeZone(Oid serverId, const char *sessionZoneName)
+{
+	ListCell   *entryCell = NULL;
+
+	foreach(entryCell, PGDuckTimeZoneEntries)
+	{
+		PGDuckTimeZoneEntry *entry = lfirst(entryCell);
+
+		if (entry->serverId == serverId &&
+			strcmp(entry->sessionZoneName, sessionZoneName) == 0)
+			return entry;
+	}
+
+	return NULL;
+}
+
+
+/*
+ * RememberPGDuckTimeZone records the zone to set on the query engine of the
+ * given server for the given session TimeZone, or NULL when the engine's
+ * default already matches it.
+ */
+static void
+RememberPGDuckTimeZone(Oid serverId, const char *sessionZoneName,
+					   const char *engineZoneName)
+{
+	MemoryContext oldContext = MemoryContextSwitchTo(TopMemoryContext);
+	PGDuckTimeZoneEntry *entry = palloc0(sizeof(PGDuckTimeZoneEntry));
+
+	entry->serverId = serverId;
+	entry->sessionZoneName = pstrdup(sessionZoneName);
+	entry->engineZoneName = engineZoneName != NULL ? pstrdup(engineZoneName) : NULL;
+
+	PGDuckTimeZoneEntries = lappend(PGDuckTimeZoneEntries, entry);
+
+	MemoryContextSwitchTo(oldContext);
 }
 
 
@@ -204,6 +622,8 @@ ReleasePGDuckConnection(PGDuckConnection * pgDuckConnection)
 	}
 
 	PGconn	   *conn = entry->pgDuckConnection.conn;
+	char	   *serverName = entry->pgDuckConnection.serverName;
+	bool		releaseExternalFD = entry->releaseExternalFD;
 
 	/*
 	 * Clear the handle before removing the entry: HASH_REMOVE returns a
@@ -211,10 +631,17 @@ ReleasePGDuckConnection(PGDuckConnection * pgDuckConnection)
 	 * with it the caller's PGDuckConnection, can be marked as released.
 	 */
 	entry->pgDuckConnection.conn = NULL;
+	entry->pgDuckConnection.serverName = NULL;
 
 	hash_search(PgDuckConnectionHash, &connectionId, HASH_REMOVE, NULL);
 
-	PQfinish(conn);
+	if (serverName != NULL)
+		pfree(serverName);
+
+	if (releaseExternalFD)
+		DisconnectFromExternalQueryEngine(conn);
+	else
+		PQfinish(conn);
 }
 
 
@@ -619,7 +1046,10 @@ ThrowIfPGDuckResultHasError(PGDuckConnection * pgDuckConnection, PGresult *resul
 					errmsg("%s", message),
 					messageDetail ? errdetail("%s", messageDetail) : 0,
 					messageHint ? errhint("%s", messageHint) : 0,
-					messageContext ? errcontext("%s", messageContext) : 0));
+					messageContext ? errcontext("%s", messageContext) : 0,
+					pgDuckConnection->serverName != NULL ?
+					errcontext("remote query on server \"%s\"",
+							   pgDuckConnection->serverName) : 0));
 }
 
 
@@ -782,20 +1212,35 @@ CancelQuery(PGconn *conn)
 	endtime = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
 										  CONNECTION_CLEANUP_TIMEOUT);
 
-	if (!StartCancelQuery(conn))
+	if (!StartCancelQuery(conn, endtime))
 		return false;
 	return FinishCancelQuery(conn, endtime, false);
 }
 
 
 /*
- * StartCancelQuery sends a cancellation over the given connection.
+ * StartCancelQuery sends a cancellation over the given connection. From
+ * PostgreSQL 17 on, it waits for the server at most until endtime, so that an
+ * external query engine that never answers cannot hang the backend.
  *
- * Copied ad verbatim from pgfdw_cancel_query_begin.
+ * Copied from pgfdw_cancel_query_begin.
  */
 static bool
-StartCancelQuery(PGconn *conn)
+StartCancelQuery(PGconn *conn, TimestampTz endtime)
 {
+#if PG_VERSION_NUM >= 170000
+	const char *errorMessage = CancelQueryEngineCommand(conn, endtime);
+
+	if (errorMessage != NULL)
+	{
+		ereport(WARNING,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("could not send cancel request: %s", errorMessage)));
+		return false;
+	}
+
+	return true;
+#else
 	PGcancel   *cancel;
 	char		errbuf[256];
 
@@ -818,6 +1263,7 @@ StartCancelQuery(PGconn *conn)
 	}
 
 	return true;
+#endif
 }
 
 /*

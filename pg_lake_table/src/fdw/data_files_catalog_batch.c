@@ -43,8 +43,13 @@
 #include "pg_lake/util/array_utils.h"
 #include "pg_lake/util/path_hash.h"
 
+#include "access/htup_details.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_class.h"
 #include "executor/spi.h"
 #include "utils/builtins.h"
+#include "utils/lsyscache.h"
+#include "utils/syscache.h"
 #if PG_VERSION_NUM < 190000
 #include "utils/dynahash.h"
 #endif
@@ -68,11 +73,13 @@ static int	AppendColumnStatsForFile(TableMetadataOperation * operation,
 									 int statIndex, Datum *pathDatums,
 									 Datum *fieldIdDatums, Datum *lowerDatums,
 									 bool *lowerNulls, Datum *upperDatums,
-									 bool *upperNulls);
+									 bool *upperNulls, Datum *nullCountDatums,
+									 bool *nullCountNulls);
 static void ExecInsertDataFileColumnStats(Oid relationId, ArrayType *pathArray,
 										  ArrayType *fieldIdArray,
 										  ArrayType *lowerArray,
-										  ArrayType *upperArray);
+										  ArrayType *upperArray,
+										  ArrayType *nullCountArray);
 static void BulkInsertDataFilePartitionValues(Oid relationId, List *addOps,
 											  HTAB *pathToFileId);
 static int	AppendPartitionValuesForFile(TableMetadataOperation * operation,
@@ -136,9 +143,8 @@ BatchableType(TableMetadataOperationType type)
 /*
  * Apply a run of DATA_FILE_ADD ops via bulk INSERTs into the three lake_table
  * catalogs (files, data_file_column_stats, data_file_partition_values) plus
- * the optional tx_data_file_ids temp table when PgLakeAddDataFileHook opts
- * in. Pays O(catalogs) SPI round trips instead of O(files * (1 + columns +
- * partition_fields)).
+ * the tx-scoped tracked-file-ids temp table. Pays O(catalogs) SPI round
+ * trips instead of O(files * (1 + columns + partition_fields)).
  */
 static void
 FlushDataFileAddBatch(Oid relationId, List *addOps)
@@ -338,6 +344,8 @@ BulkInsertDataFileColumnStats(Oid relationId, List *addOps)
 	bool	   *lowerNulls = palloc(sizeof(bool) * statCapacity);
 	Datum	   *upperDatums = palloc(sizeof(Datum) * statCapacity);
 	bool	   *upperNulls = palloc(sizeof(bool) * statCapacity);
+	Datum	   *nullCountDatums = palloc(sizeof(Datum) * statCapacity);
+	bool	   *nullCountNulls = palloc(sizeof(bool) * statCapacity);
 	int			statIndex = 0;
 
 	foreach(operationCell, addOps)
@@ -350,7 +358,8 @@ BulkInsertDataFileColumnStats(Oid relationId, List *addOps)
 		statIndex = AppendColumnStatsForFile(operation, statIndex,
 											 pathDatums, fieldIdDatums,
 											 lowerDatums, lowerNulls,
-											 upperDatums, upperNulls);
+											 upperDatums, upperNulls,
+											 nullCountDatums, nullCountNulls);
 	}
 	Assert(statIndex <= statCapacity);
 
@@ -361,9 +370,10 @@ BulkInsertDataFileColumnStats(Oid relationId, List *addOps)
 	ArrayType  *fieldIdArray = MakeArrayFromDatums(fieldIdDatums, NULL, statIndex, INT8OID);
 	ArrayType  *lowerArray = MakeArrayFromDatums(lowerDatums, lowerNulls, statIndex, TEXTOID);
 	ArrayType  *upperArray = MakeArrayFromDatums(upperDatums, upperNulls, statIndex, TEXTOID);
+	ArrayType  *nullCountArray = MakeArrayFromDatums(nullCountDatums, nullCountNulls, statIndex, INT8OID);
 
 	ExecInsertDataFileColumnStats(relationId, pathArray, fieldIdArray,
-								  lowerArray, upperArray);
+								  lowerArray, upperArray, nullCountArray);
 }
 
 
@@ -376,7 +386,8 @@ static int
 AppendColumnStatsForFile(TableMetadataOperation * operation, int statIndex,
 						 Datum *pathDatums, Datum *fieldIdDatums,
 						 Datum *lowerDatums, bool *lowerNulls,
-						 Datum *upperDatums, bool *upperNulls)
+						 Datum *upperDatums, bool *upperNulls,
+						 Datum *nullCountDatums, bool *nullCountNulls)
 {
 	ListCell   *statsCell = NULL;
 
@@ -402,6 +413,10 @@ AppendColumnStatsForFile(TableMetadataOperation * operation, int statIndex,
 			? CStringGetTextDatum(columnStats->upperBoundText)
 			: (Datum) 0;
 		upperNulls[statIndex] = (columnStats->upperBoundText == NULL);
+		nullCountDatums[statIndex] = columnStats->hasNullCount
+			? Int64GetDatum(columnStats->nullCount)
+			: (Datum) 0;
+		nullCountNulls[statIndex] = !columnStats->hasNullCount;
 
 		statIndex++;
 	}
@@ -414,7 +429,7 @@ AppendColumnStatsForFile(TableMetadataOperation * operation, int statIndex,
 static void
 ExecInsertDataFileColumnStats(Oid relationId, ArrayType *pathArray,
 							  ArrayType *fieldIdArray, ArrayType *lowerArray,
-							  ArrayType *upperArray)
+							  ArrayType *upperArray, ArrayType *nullCountArray)
 {
 	/*
 	 * See ExecInsertDataFiles: multi-arg unnest cannot be
@@ -422,17 +437,18 @@ ExecInsertDataFileColumnStats(Oid relationId, ArrayType *pathArray,
 	 */
 	char	   *query =
 		"INSERT INTO " DATA_FILE_COLUMN_STATS_TABLE_QUALIFIED " "
-		"(table_name, path, field_id, lower_bound, upper_bound) "
-		"SELECT $1, path, field_id, lower_bound, upper_bound "
-		"FROM unnest($2, $3, $4, $5) "
-		"AS t(path, field_id, lower_bound, upper_bound)";
+		"(table_name, path, field_id, lower_bound, upper_bound, null_count) "
+		"SELECT $1, path, field_id, lower_bound, upper_bound, null_count "
+		"FROM unnest($2, $3, $4, $5, $6) "
+		"AS t(path, field_id, lower_bound, upper_bound, null_count)";
 
-	DECLARE_SPI_ARGS(5);
+	DECLARE_SPI_ARGS(6);
 	SPI_ARG_VALUE(1, OIDOID, relationId, false);
 	SPI_ARG_VALUE(2, TEXTARRAYOID, pathArray, false);
 	SPI_ARG_VALUE(3, INT8ARRAYOID, fieldIdArray, false);
 	SPI_ARG_VALUE(4, TEXTARRAYOID, lowerArray, false);
 	SPI_ARG_VALUE(5, TEXTARRAYOID, upperArray, false);
+	SPI_ARG_VALUE(6, INT8ARRAYOID, nullCountArray, false);
 
 	SPI_START_EXTENSION_OWNER(PgLakeTable);
 	SPI_EXECUTE(query, /* readOnly = */ false);
@@ -601,38 +617,26 @@ AddOpHasPartitionValues(TableMetadataOperation * operation)
 
 
 /*
- * Collect file ids opted in by PgLakeAddDataFileHook and insert them into
- * the tx-scoped temp table. The hook fires once per CONTENT_DATA op; ids are
- * resolved via pathToFileId rather than a JOIN to lake_table.files.
+ * Record the id of every file this batch added into the tx-scoped temp
+ * table, regardless of content type. Ids are resolved via pathToFileId
+ * rather than a JOIN back to lake_table.files.
+ *
+ * Unconditional: earlier this only ran when a sibling extension opted in
+ * via PgLakeAddDataFileHook, which meant the temp table -- and therefore
+ * every newFilesOnly read, including the append-only commit path in
+ * track_iceberg_metadata_changes.c -- silently saw no rows by default.
  */
 static void
 BulkInsertTrackedFileIds(List *addOps, HTAB *pathToFileId)
 {
-	if (PgLakeAddDataFileHook == NULL)
-		return;
-
-	/*
-	 * Lazy palloc: most batches won't have any hook-tracked files (the hook
-	 * only fires for CONTENT_DATA ops and only when the sibling extension
-	 * opts in). Defer the allocation to the first hit so partition-only or
-	 * deletes-only runs don't pay for an array they'll never use.
-	 */
 	int			fileCount = list_length(addOps);
-	Datum	   *fileIdDatums = NULL;
+	Datum	   *fileIdDatums = palloc(sizeof(Datum) * fileCount);
 	int			trackedFileCount = 0;
 	ListCell   *operationCell = NULL;
 
 	foreach(operationCell, addOps)
 	{
 		TableMetadataOperation *operation = lfirst(operationCell);
-
-		if (operation->content != CONTENT_DATA)
-			continue;
-		if (!PgLakeAddDataFileHook())
-			continue;
-
-		if (fileIdDatums == NULL)
-			fileIdDatums = palloc(sizeof(Datum) * fileCount);
 
 		FileIdHashEntry *entry = (FileIdHashEntry *)
 			PathHashSearch(pathToFileId, operation->path, HASH_FIND, NULL);
@@ -641,8 +645,7 @@ BulkInsertTrackedFileIds(List *addOps, HTAB *pathToFileId)
 		fileIdDatums[trackedFileCount++] = Int64GetDatum(entry->fileId);
 	}
 
-	if (trackedFileCount == 0)
-		return;
+	Assert(trackedFileCount == fileCount);
 
 	CreateTxDataFileIdsTempTableIfNotExists();
 
@@ -658,7 +661,7 @@ static void
 ExecInsertTrackedFileIds(ArrayType *fileIdArray)
 {
 	char	   *query =
-		"INSERT INTO " TX_DATA_FILES_QUALIFIED_TABLE_NAME " (id) "
+		"INSERT INTO " TX_DATA_FILES_TABLE_NAME " (id) "
 		"SELECT id FROM pg_catalog.unnest($1) AS t(id)";
 
 	DECLARE_SPI_ARGS(1);
@@ -681,13 +684,63 @@ ExecInsertTrackedFileIds(ArrayType *fileIdArray)
 static void
 CreateTxDataFileIdsTempTableIfNotExists(void)
 {
+	if (TxDataFileIdsTableExists())
+		return;
+
 	const char *query =
-		"create temporary table if not exists " TX_DATA_FILES_QUALIFIED_TABLE_NAME " "
+		"create temporary table " TX_DATA_FILES_TABLE_NAME " "
 		"(id bigint primary key) USING heap ON COMMIT DELETE ROWS;";
 
 	SPI_START_EXTENSION_OWNER_ALLOWING_TEMP_OBJECTS(PgLakeTable);
 	SPI_execute(query, /* readOnly = */ false, 0);
 	SPI_END();
+}
+
+
+/*
+ * TxDataFileIdsTableExists returns whether the session already has the
+ * tracker temp table, and errors if a relation by that name exists that
+ * pg_lake_table cannot safely use.
+ *
+ * The table lives in the session user's temp schema but is written and read
+ * as the extension owner, so a table, view or trigger the user put there
+ * would be used with the owner's privileges. Triggers are checked even on our
+ * own table, since default privileges can give the user TRIGGER on it.
+ */
+bool
+TxDataFileIdsTableExists(void)
+{
+	Oid			tempNamespaceId = LookupExplicitNamespace("pg_temp", true);
+
+	if (!OidIsValid(tempNamespaceId))
+		return false;
+
+	Oid			relationId = get_relname_relid(TX_DATA_FILES_TABLE_RELNAME,
+											   tempNamespaceId);
+
+	if (!OidIsValid(relationId))
+		return false;
+
+	HeapTuple	classTuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relationId));
+
+	if (!HeapTupleIsValid(classTuple))
+		elog(ERROR, "cache lookup failed for relation %u", relationId);
+
+	Form_pg_class classForm = (Form_pg_class) GETSTRUCT(classTuple);
+	bool		isOurs = classForm->relowner == ExtensionOwnerId(PgLakeTable) &&
+		classForm->relkind == RELKIND_RELATION &&
+		!classForm->relhastriggers;
+
+	ReleaseSysCache(classTuple);
+
+	if (!isOurs)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("relation \"%s\" cannot be used by pg_lake_table",
+						TX_DATA_FILES_TABLE_NAME),
+				 errhint("Run DISCARD TEMP or start a new session.")));
+
+	return true;
 }
 
 

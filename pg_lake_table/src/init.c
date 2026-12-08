@@ -18,6 +18,8 @@
 /*
  * pg_lake_copy extension entry-point.
  */
+#include <limits.h>
+
 #include "postgres.h"
 #include "fmgr.h"
 #include "miscadmin.h"
@@ -32,6 +34,7 @@
 #include "pg_extension_base/extension_ids.h"
 #include "pg_lake/fdw/pg_lake_table.h"
 #include "pg_lake/fdw/data_file_pruning.h"
+#include "pg_lake/fdw/equality_delete.h"
 #include "pg_lake/fdw/shippable.h"
 #include "pg_lake/fdw/writable_table.h"
 #include "pg_lake/fdw/multi_data_file_dest.h"
@@ -55,6 +58,8 @@ PG_MODULE_MAGIC;
 void		_PG_init(void);
 
 static bool CheckTargetFileSizeMB(int *newval, void **extra, GucSource source);
+static bool ErrorIfDiscardTempWithIcebergChanges(ProcessUtilityParams * processUtilityParams,
+												 void *arg);
 
 
 static const struct config_enum_entry LogLevelOptions[] = {
@@ -96,7 +101,7 @@ _PG_init(void)
 							 NULL,
 							 &EnableStrictPushdown,
 							 true,
-							 PGC_USERSET,
+							 PGC_SUSET,
 							 GUC_STANDARD,
 							 NULL,
 							 NULL,
@@ -144,6 +149,17 @@ _PG_init(void)
 							 NULL,
 							 NULL);
 
+	DefineCustomBoolVariable("pg_lake_table.enable_equality_delete_validation",
+							 "Validates equality delete keys against Parquet file footers.",
+							 "Disable only when the external writer guarantees valid delete key columns.",
+							 &EnableEqualityDeleteValidation,
+							 true,
+							 PGC_USERSET,
+							 GUC_STANDARD,
+							 NULL,
+							 NULL,
+							 NULL);
+
 	DefineCustomBoolVariable("pg_lake_table.enable_data_file_pruning",
 							 "Enables data file pruning based on the metadata statistics "
 							 "for iceberg tables.",
@@ -182,6 +198,21 @@ _PG_init(void)
 							NULL,
 							NULL,
 							NULL);
+
+	DefineCustomBoolVariable("pg_lake_table.enable_append_only_commit_fast_path",
+							 "Builds pre-commit Iceberg metadata operations for a "
+							 "transaction that added data files and removed none "
+							 "directly from the catalog's per-tx tracked file ids, "
+							 "instead of diffing every file of the table against the "
+							 "last pushed metadata. Disable to always run the diff.",
+							 NULL,
+							 &EnableAppendOnlyCommitFastPath,
+							 true,
+							 PGC_SUSET,
+							 GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
+							 NULL,
+							 NULL,
+							 NULL);
 
 	DefineCustomIntVariable("pg_lake_table.copy_on_write_threshold",
 							"Determines the percentage of deleted rows in a file "
@@ -311,7 +342,7 @@ _PG_init(void)
 							"during a single vacuum operation.",
 							NULL,
 							&MaxFileRemovalsPerVacuum,
-							100000,
+							10000,
 							0,
 							INT_MAX,
 							PGC_SUSET,
@@ -420,6 +451,7 @@ _PG_init(void)
 	RegisterUtilityStatementHandler(ProcessAlterTypeAttributeRename, NULL);
 	RegisterUtilityStatementHandler(ProcessEnumStatement, NULL);
 	RegisterUtilityStatementHandler(ProcessDropPgLakeTable, NULL);
+	RegisterUtilityStatementHandler(ErrorIfDiscardTempWithIcebergChanges, NULL);
 
 	/*
 	 * Add as the last handler, execute as the first. Don't worry, you'll have
@@ -455,4 +487,31 @@ CheckTargetFileSizeMB(int *newval, void **extra, GucSource source)
 {
 	return *newval <= 0 || *newval >= MIN_TARGET_FILE_SIZE_MB ||
 		(IsTransactionState() && superuser());
+}
+
+
+/*
+ * ErrorIfDiscardTempWithIcebergChanges blocks DISCARD TEMP while the
+ * transaction has Iceberg changes, since it would drop the temp table that
+ * records which files the transaction added and leave those files out of the
+ * commit.
+ */
+static bool
+ErrorIfDiscardTempWithIcebergChanges(ProcessUtilityParams * processUtilityParams,
+									 void *arg)
+{
+	Node	   *parsetree = processUtilityParams->plannedStmt->utilityStmt;
+
+	if (!IsA(parsetree, DiscardStmt))
+		return false;
+
+	DiscardStmt *discardStmt = (DiscardStmt *) parsetree;
+
+	if (discardStmt->target == DISCARD_TEMP && HasAnyTrackedIcebergMetadataChanges())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot run DISCARD TEMP in a transaction that modified "
+						"Iceberg tables")));
+
+	return false;
 }

@@ -29,6 +29,7 @@
 #include "pg_lake/iceberg/metadata_spec.h"
 #include "pg_lake/iceberg/operations/manifest_merge.h"
 #include "pg_lake/storage/local_storage.h"
+#include "pg_lake/util/injection_points.h"
 #include "pg_lake/util/rel_utils.h"
 #include "pg_lake/util/string_utils.h"
 #include "pg_lake/util/s3_writer_utils.h"
@@ -66,11 +67,11 @@ static HTAB *GroupManifestsByPartitionSpecId(List *manifests);
 static ManifestGroup * FindBestFitManifestGroupForManifest(List *manifestGroups, IcebergManifest * manifest, int64_t targetSize);
 static List *CreateManifestGroupsWithTargetSize(List *manifests, int64_t targetSize);
 static bool RemoveDeletedManifestEntriesInternal(IcebergManifest * *manifest, IcebergSnapshot * currentSnapshot,
-												 List *allTransforms, IcebergManifestContentType contentType,
+												 List *allTransforms, IcebergManifestWriteContext * writeContext, IcebergManifestContentType contentType,
 												 const char *metadataLocation, const char *snapshotUUID, int *manifestIndex);
 static bool IsMergeableManifestGroup(ManifestGroup * manifestGroup, IcebergManifest * latestManifest);
 static IcebergManifest * MergeManifestGroup(ManifestGroup * mergeableManifestGroup, IcebergSnapshot * currentSnapshot,
-											List *allTransforms, int mergedManifestIndex, const char *metadataLocation,
+											List *allTransforms, IcebergManifestWriteContext * writeContext, int mergedManifestIndex, const char *metadataLocation,
 											const char *snapshotUUID);
 
 #ifdef USE_ASSERT_CHECKING
@@ -116,7 +117,7 @@ int			ManifestMinCountToMerge = DEFAULT_MANIFEST_MIN_COUNT_TO_MERGE;
  */
 List *
 MergeDataManifests(IcebergSnapshot * currentSnapshot,
-				   List *allTransforms,
+				   List *allTransforms, IcebergManifestWriteContext * writeContext,
 				   List *dataManifests,
 				   const char *metadataLocation,
 				   const char *snapshotUUID,
@@ -166,7 +167,7 @@ MergeDataManifests(IcebergSnapshot * currentSnapshot,
 
 			if (IsMergeableManifestGroup(manifestGroup, latestManifest))
 			{
-				IcebergManifest *mergedManifest = MergeManifestGroup(manifestGroup, currentSnapshot, allTransforms,
+				IcebergManifest *mergedManifest = MergeManifestGroup(manifestGroup, currentSnapshot, allTransforms, writeContext,
 																	 *manifestIndex, metadataLocation,
 																	 snapshotUUID);
 
@@ -200,7 +201,7 @@ MergeDataManifests(IcebergSnapshot * currentSnapshot,
  */
 bool
 RemoveDeletedManifestEntries(IcebergSnapshot * currentSnapshot,
-							 List *allTransforms,
+							 List *allTransforms, IcebergManifestWriteContext * writeContext,
 							 List **manifests,
 							 IcebergManifestContentType contentType,
 							 const char *metadataLocation,
@@ -217,8 +218,26 @@ RemoveDeletedManifestEntries(IcebergSnapshot * currentSnapshot,
 	{
 		IcebergManifest *manifest = lfirst(manifestCell);
 
+		/*
+		 * The manifest list records how many entries of this manifest are
+		 * marked deleted, so a manifest without any has nothing for us to
+		 * remove and we can carry it over without reading it. The counts are
+		 * required fields in format version 2, and we neither read nor write
+		 * anything older, so they are always set here.
+		 *
+		 * The remaining entry count has to be non-zero as well, because a
+		 * manifest whose entries are all gone is dropped rather than carried
+		 * into the new snapshot.
+		 */
+		if (manifest->deleted_files_count == 0 &&
+			manifest->added_files_count + manifest->existing_files_count > 0)
+		{
+			resultManifests = lappend(resultManifests, manifest);
+			continue;
+		}
+
 		bool		modified = RemoveDeletedManifestEntriesInternal(&manifest, currentSnapshot,
-																	allTransforms, contentType,
+																	allTransforms, writeContext, contentType,
 																	metadataLocation, snapshotUUID,
 																	manifestIndex);
 
@@ -443,7 +462,7 @@ IsMergeableManifestGroup(ManifestGroup * manifestGroup, IcebergManifest * latest
  */
 static IcebergManifest *
 MergeManifestGroup(ManifestGroup * mergeableManifestGroup, IcebergSnapshot * currentSnapshot,
-				   List *allTransforms, int mergedManifestIndex, const char *metadataLocation,
+				   List *allTransforms, IcebergManifestWriteContext * writeContext, int mergedManifestIndex, const char *metadataLocation,
 				   const char *snapshotUUID)
 {
 	List	   *mergeableManifestEntries = NIL;
@@ -453,7 +472,7 @@ MergeManifestGroup(ManifestGroup * mergeableManifestGroup, IcebergSnapshot * cur
 	{
 		IcebergManifest *newManifest = lfirst(mergeableManifestCell);
 
-		List	   *manifestEntries = FetchManifestEntriesFromManifest(newManifest, NULL);
+		List	   *manifestEntries = ReadManifestEntries(newManifest->manifest_path, true);
 
 		/*
 		 * set the status of entries to EXISTING if they are from the old
@@ -475,7 +494,9 @@ MergeManifestGroup(ManifestGroup * mergeableManifestGroup, IcebergSnapshot * cur
 																snapshotUUID,
 																mergedManifestIndex, "");
 
-	int64_t		manifestSize = UploadIcebergManifestToURI(mergeableManifestEntries, remoteManifestPath);
+	int64_t		manifestSize = UploadIcebergManifestToURI(mergeableManifestEntries, remoteManifestPath,
+														  writeContext, mergeableManifestGroup->partitionSpecId,
+														  ICEBERG_MANIFEST_FILE_CONTENT_DATA);
 
 	IcebergManifest *mergedManifest =
 		CreateNewIcebergManifest(currentSnapshot, mergeableManifestGroup->partitionSpecId,
@@ -493,7 +514,7 @@ MergeManifestGroup(ManifestGroup * mergeableManifestGroup, IcebergSnapshot * cur
  */
 static bool
 RemoveDeletedManifestEntriesInternal(IcebergManifest * *manifest, IcebergSnapshot * currentSnapshot,
-									 List *allTransforms, IcebergManifestContentType contentType,
+									 List *allTransforms, IcebergManifestWriteContext * writeContext, IcebergManifestContentType contentType,
 									 const char *metadataLocation, const char *snapshotUUID, int *manifestIndex)
 {
 	/*
@@ -522,7 +543,10 @@ RemoveDeletedManifestEntriesInternal(IcebergManifest * *manifest, IcebergSnapsho
 
 	MemoryContext callerCtx = MemoryContextSwitchTo(perManifestCtx);
 
-	List	   *manifestEntries = FetchManifestEntriesFromManifest(*manifest, NULL);
+	/* tests attach here to check that a manifest is not read needlessly */
+	INJECTION_POINT_COMPAT("manifest-merge-read-manifest-entries");
+
+	List	   *manifestEntries = ReadManifestEntries((*manifest)->manifest_path, true);
 
 	List	   *newManifestEntries = NIL;
 
@@ -556,7 +580,9 @@ RemoveDeletedManifestEntriesInternal(IcebergManifest * *manifest, IcebergSnapsho
 									   snapshotUUID,
 									   (*manifestIndex)++, "");
 
-		int64_t		manifestSize = UploadIcebergManifestToURI(newManifestEntries, remoteManifestPath);
+		int64_t		manifestSize = UploadIcebergManifestToURI(newManifestEntries, remoteManifestPath,
+															  writeContext, (*manifest)->partition_spec_id,
+															  contentType);
 
 		IcebergManifest *newManifest =
 			CreateNewIcebergManifest(currentSnapshot, (*manifest)->partition_spec_id, allTransforms,

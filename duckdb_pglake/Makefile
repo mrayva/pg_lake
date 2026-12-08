@@ -11,7 +11,7 @@ EXT_FLAGS=-DBUILD_EXTENSIONS="tpch;json;icu"
 # GitHub actions uses a hash of the Makefile and source
 # files as a cache key. When we update the DuckDB version,
 # we should update the line below to trigger a new hash.
-DUCKDB_VERSION=1.5.5
+DUCKDB_VERSION=1.5.6
 
 # We install libduckdb.so into the postgres direcotry
 PG_CONFIG ?= pg_config
@@ -74,11 +74,11 @@ UNAME_S := $(shell uname -s)
 
 # Detect number of cores
 ifeq ($(UNAME_S),Linux)
-	NCORES := $(shell nproc)
+  NCORES ?= $(shell nproc)
 else ifeq ($(UNAME_S),Darwin)
-	NCORES := $(shell sysctl hw.ncpu | awk '{print $$2}')
+  NCORES ?= $(shell sysctl hw.ncpu | awk '{print $$2}')
 else
-	NCORES := 4
+  NCORES ?= 4
 endif
 
 # Conditionally set the library name
@@ -133,17 +133,21 @@ release: patch_duckdb
 #### Misc
 
 patch_duckdb: $(shell find patches -type f -name '*.patch')
+	# Reset each submodule to its pinned commit, including any files a previous
+	# run's patches created, so that every run applies the patches to pristine
+	# sources. Stop at the first patch that does not apply.
+	set -e ; \
 	for patchdir in duckdb duckdb-postgres ; do \
-		(cd $$patchdir && \
-		git checkout -f . && \
-		find ../patches/$$patchdir -type f -name '*.patch' -print | sort | xargs -0 printf '%s ' | \
-		while read -r patch; do \
+		git -C $$patchdir checkout -f . ; \
+		git -C $$patchdir clean -fdq ; \
+		for patch in $$(find patches/$$patchdir -type f -name '*.patch' | sort) ; do \
 			echo "applying $$patch to $$patchdir" ; \
-			git apply --ignore-whitespace "$$patch"; \
-		done;) \
+			git -C $$patchdir apply --ignore-whitespace "$(CURDIR)/$$patch" ; \
+		done ; \
 	done
 	# Out-of-tree extensions are fetched by CMake, which applies the patches it
 	# finds in the DuckDB source tree, so copy ours there before building.
+	set -e ; \
 	for extdir in patches/extensions/*/ ; do \
 		[ -d "$$extdir" ] || continue ; \
 		ext=$$(basename $$extdir) ; \
@@ -155,8 +159,8 @@ patch_duckdb: $(shell find patches -type f -name '*.patch')
 
 clean_patches:
 	for patchdir in duckdb duckdb-postgres ; do \
-		(cd $$patchdir && \
-		git checkout -f . ); \
+		git -C $$patchdir checkout -f . && \
+		git -C $$patchdir clean -fdq ; \
 	done
 	for extdir in patches/extensions/*/ ; do \
 		[ -d "$$extdir" ] || continue ; \

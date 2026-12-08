@@ -38,6 +38,7 @@
 #include "pg_lake/fdw/shippable.h"
 #include "pg_lake/fdw/schema_operations/register_field_ids.h"
 #include "pg_lake/iceberg/catalog.h"
+#include "pg_lake/iceberg/catalog_stats.h"
 #include "pg_lake/planner/dbt.h"
 #include "pg_lake/planner/explain.h"
 #include "pg_lake/planner/pushdown_utils.h"
@@ -51,6 +52,7 @@
 #include "pg_lake/pgduck/client.h"
 #include "pg_lake/pgduck/explain.h"
 #include "pg_lake/pgduck/map.h"
+#include "pg_lake/pgduck/query_engine.h"
 #include "pg_lake/pgduck/rewrite_query.h"
 #include "pg_lake/pgduck/serialize.h"
 #include "pg_lake/test/hide_lake_objects.h"
@@ -98,6 +100,16 @@ typedef struct IsShippableContext
 
 	/* range table of the query currently being walked, NIL outside a query */
 	List	   *rtable;
+
+	/* permission infos of the query currently being walked */
+	List	   *rteperminfos;
+
+	/*
+	 * query engine of the first table we found, with the user it is read as,
+	 * which all tables must share
+	 */
+	QueryEngine queryEngine;
+	bool		hasQueryEngine;
 }			IsShippableContext;
 
 
@@ -166,7 +178,7 @@ typedef struct QueryPushdownScanState
 {
 	CustomScanState customScanState;
 
-	/* query to execute */
+	/* query to execute, with its parameters renumbered once the scan begins */
 	Query	   *query;
 	List	   *restrictionsList;
 	char	   *queryString;
@@ -184,10 +196,14 @@ typedef struct QueryPushdownScanState
 	EState	   *estate;
 
 	/* connection properties */
+	QueryEngine queryEngine;
 	PGDuckConnection *connection;
 	char	  **receivedValues;
 
+	/* the parameters, numbered as in the plan, which the restrictions use */
 	ParamListInfo paramListInfo;
+
+	/* the values of the parameters, numbered as in the query that is sent */
 	int			numParams;
 	const char **parameterValues;
 }			QueryPushdownScanState;
@@ -396,7 +412,8 @@ AddMissingRTEAliasaes(Node *node, void *context)
 
 /*
  * HasLakeRTE recursively walks the node tree to determine
- * whether there is a pg_lake_table RangeTblEntry.
+ * whether there is a pg_lake_table RangeTblEntry, which is a table
+ * that is served by a query engine.
  */
 bool
 HasLakeRTE(Node *node, void *context)
@@ -417,7 +434,7 @@ HasLakeRTE(Node *node, void *context)
 	{
 		RangeTblEntry *rte = (RangeTblEntry *) node;
 
-		if (IsAnyLakeForeignTable(rte))
+		if (IsQueryEngineTable(rte))
 			return true;
 
 		/* query_tree_walker descends into RTEs */
@@ -647,10 +664,12 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 	{
 		bool		prevHasUnnest = context->hasUnnest;
 		List	   *prevRtable = context->rtable;
+		List	   *prevRtePermInfos = context->rteperminfos;
 		Query	   *query = (Query *) node;
 
 		/* so that a Var below can be resolved to the relation it comes from */
 		context->rtable = query->rtable;
+		context->rteperminfos = query->rteperminfos;
 
 		if (query->hasForUpdate)
 		{
@@ -696,6 +715,7 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 
 		context->hasUnnest = prevHasUnnest;
 		context->rtable = prevRtable;
+		context->rteperminfos = prevRtePermInfos;
 
 		return false;
 	}
@@ -732,12 +752,44 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 		}
 
 		/* we only support pg_lake relations for the moment */
-		if (rte->rtekind == RTE_RELATION && !IsAnyLakeForeignTable(rte))
+		if (rte->rtekind == RTE_RELATION && !IsQueryEngineTable(rte))
 		{
 			if (context->stopAtFirstNotShippable)
 				return true;
 
 			RecordNotShippableObject(context, rte->relid, RelationRelationId, NOT_SHIPPABLE_TABLE);
+		}
+		else if (rte->rtekind == RTE_RELATION)
+		{
+			/*
+			 * The query is sent to one engine, which has to serve all tables.
+			 * An external engine is reached with one user's user mapping, so
+			 * its tables also have to be read as the same user, which differs
+			 * for a table read through a view.
+			 */
+			QueryEngine queryEngine = GetRteQueryEngine(rte, context->rteperminfos);
+
+			if (!context->hasQueryEngine)
+			{
+				context->queryEngine = queryEngine;
+				context->hasQueryEngine = true;
+			}
+			else if (queryEngine.serverId != context->queryEngine.serverId)
+			{
+				if (context->stopAtFirstNotShippable)
+					return true;
+
+				RecordNotShippableObject(context, rte->relid, RelationRelationId,
+										 NOT_SHIPPABLE_MIXED_QUERY_ENGINES);
+			}
+			else if (queryEngine.userId != context->queryEngine.userId)
+			{
+				if (context->stopAtFirstNotShippable)
+					return true;
+
+				RecordNotShippableObject(context, rte->relid, RelationRelationId,
+										 NOT_SHIPPABLE_MIXED_QUERY_ENGINE_USERS);
+			}
 		}
 
 		if (rte->rtekind == RTE_RELATION && has_subclass(rte->relid) &&
@@ -1059,6 +1111,13 @@ ExpressionHasNonShippableObject(Node *node, bool srfAllowed, IsShippableContext 
 	else if (IsA(node, CoerceViaIO))
 	{
 		CoerceViaIO *expr = (CoerceViaIO *) node;
+		Oid			nestedType = GetIOCastNestedType(expr);
+
+		if (OidIsValid(nestedType))
+		{
+			TryRecordNotShippableObject(context, nestedType, TypeRelationId, NOT_SHIPPABLE_TEXT_CAST);
+			return true;
+		}
 
 		/*
 		 * We already keep track of the shippability of types. As long as both
@@ -1492,6 +1551,12 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	/* copyParamList forces to fetch dynamic parameters */
 	ParamListInfo paramListInfo = copyParamList(estate->es_param_list_info);
 
+	/*
+	 * The restrictions number the parameters as the plan does, so the data
+	 * files are pruned with a list that the renumbering below leaves alone.
+	 */
+	ParamListInfo planParamListInfo = copyParamList(paramListInfo);
+
 	/* in some scenarios, we modify the query */
 	Query	   *scanQuery = copyObject(scanState->query);
 
@@ -1501,6 +1566,9 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	 */
 	if (paramListInfo != NULL && paramListInfo->numParams != 0)
 		RemoveUnusedParametersFromList(scanQuery, paramListInfo);
+
+	/* EXPLAIN shows the query with the parameters it is sent with */
+	scanState->query = copyObject(scanQuery);
 
 	/*
 	 * For INSERT..SELECT, we transform the query into a SELECT whose results
@@ -1523,6 +1591,9 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 		TransformPushdownableInsertSelect(scanQuery);
 	}
 
+	/* the engine of the tables, and the user they are read as */
+	scanState->queryEngine = GetQueryEngineForQuery(scanQuery);
+
 	/*
 	 * Override all the RTE_RELATIONs that are pg_lake tables with
 	 * read_table('table_name') function calls.
@@ -1539,8 +1610,13 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	 * needs no push of its own.
 	 */
 	PgLakeScanSnapshot *snapshot =
-		CreatePgLakeScanSnapshot(rteList, relationRestrictionsList, paramListInfo,
+		CreatePgLakeScanSnapshot(rteList, relationRestrictionsList, planParamListInfo,
 								 includeChildren, InvalidOid);
+
+	bool		explainRequested = eflags & EXEC_FLAG_EXPLAIN_ONLY;
+
+	if (!explainRequested)
+		CountCatalogTableScans(rteList);
 
 	/*
 	 * Deparse the query and replace read_table('table_name') with the
@@ -1548,7 +1624,6 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	 */
 	char	   *pgDuckSQLTemplate = PreparePGDuckSQLTemplate(scanQuery);
 
-	bool		explainRequested = eflags & EXEC_FLAG_EXPLAIN_ONLY;
 	char	   *queryString = ReplaceReadTableFunctionCalls(pgDuckSQLTemplate,
 															snapshot,
 															explainRequested);
@@ -1564,12 +1639,17 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	}
 
 	scanState->queryString = queryString;
-	scanState->connection = GetPGDuckConnection();
+	/* in the other cases no query is sent on this connection */
+	bool		setSessionTimeZone = !explainRequested &&
+		scanState->insertIntoRelid == InvalidOid;
+
+	scanState->connection = GetQueryEngineConnection(scanState->queryEngine,
+													 setSessionTimeZone);
 	scanState->tupleDesc = tupleDesc;
 	scanState->attributeInputMetadata = TupleDescGetAttInMetadata(tupleDesc);
 	scanState->estate = estate;
 	scanState->receivedValues = (char **) palloc0(tupleDesc->natts * sizeof(char *));
-	scanState->paramListInfo = paramListInfo;
+	scanState->paramListInfo = planParamListInfo;
 	scanState->numParams = 0;
 	scanState->parameterValues = 0;
 
@@ -1681,20 +1761,29 @@ QueryPushdownScanNextInternal(CustomScanState *node)
 		return NULL;
 	}
 
-	PGresult   *result = WaitForResult(scanState->connection);
+	PGresult   *result = NULL;
+
+	/*
+	 * The empty PGRES_TUPLES_OK ends the rows, but ReadyForQuery may still be
+	 * pending. Consume it before reporting EOF and releasing the connection.
+	 */
+	for (;;)
+	{
+		result = WaitForResult(scanState->connection);
+		if (result == NULL || PQresultStatus(result) != PGRES_TUPLES_OK ||
+			PQntuples(result) != 0)
+			break;
+
+		PQclear(result);
+		result = NULL;
+	}
 
 	if (result == NULL)
 	{
 		return NULL;
 	}
 
-	/* one way of SingleRowMode to indicate we are at the end */
-	if (PQresultStatus(result) == PGRES_TUPLES_OK && PQntuples(result) == 0)
-	{
-		PQclear(result);
-		return NULL;
-	}
-	else if (PQresultStatus(result) != PGRES_SINGLE_TUPLE)
+	if (PQresultStatus(result) != PGRES_SINGLE_TUPLE)
 	{
 		CheckPGDuckResult(scanState->connection, result);
 	}
@@ -1828,7 +1917,11 @@ QueryPushdownExplainScan(CustomScanState *node, List *ancestors,
 
 	ExplainPropertyText("Engine", "DuckDB", es);
 
-	if (es->verbose)
+	if (!QueryEnginesEqual(scanState->queryEngine, PGDUCK_QUERY_ENGINE))
+		ExplainPropertyText("Server", GetQueryEngineName(scanState->queryEngine), es);
+
+	/* an external query engine reads no files that we know of */
+	if (es->verbose && QueryEnginesEqual(scanState->queryEngine, PGDUCK_QUERY_ENGINE))
 	{
 		int			dataFileScans = 0;
 		int			deleteFileScans = 0;
@@ -1840,18 +1933,24 @@ QueryPushdownExplainScan(CustomScanState *node, List *ancestors,
 
 		ExplainPropertyText("Data Files Scanned", dataFileScansString, es);
 		ExplainPropertyText("Deletion Files Scanned", deleteFileScansString, es);
+	}
 
+	if (es->verbose)
+	{
 		if (scanState->insertIntoRelid != InvalidOid)
 		{
 			IcebergOutOfRangePolicy outOfRangePolicy =
 				GetIcebergOutOfRangePolicyForTable(scanState->insertIntoRelid);
+			DataFileSchema *insertSchema =
+				GetDataFileSchemaForTable(scanState->insertIntoRelid);
 
 			if (outOfRangePolicy != ICEBERG_OOR_NONE)
 				queryString =
 					IcebergWrapQueryWithErrorOrClampChecks(queryString,
 														   scanState->insertTargetTupleDesc,
 														   outOfRangePolicy,
-														   false);
+														   false,
+														   insertSchema);
 
 			if (IsWritableIcebergTable(scanState->insertIntoRelid))
 			{
@@ -1861,7 +1960,7 @@ QueryPushdownExplainScan(CustomScanState *node, List *ancestors,
 												 false,
 												 ICEBERG_REWRITE_NATIVE_ENCODE |
 												 ICEBERG_REWRITE_STORAGE_CAST,
-												 GetDataFileSchemaForTable(scanState->insertIntoRelid));
+												 insertSchema);
 			}
 		}
 
@@ -1878,7 +1977,8 @@ QueryPushdownExplainScan(CustomScanState *node, List *ancestors,
 	}
 
 
-	ExplainPGDuckQuery(realQuery, scanState->numParams, scanState->parameterValues, es);
+	ExplainPGDuckQuery(scanState->queryEngine, realQuery, scanState->numParams,
+					   scanState->parameterValues, es);
 }
 
 
@@ -1954,7 +2054,8 @@ RemoveUnusedParametersFromList(Query *query, ParamListInfo paramList)
 
 /*
  * FindAllParams walks through the query tree and finds all Param
- * nodes.
+ * nodes of the query's parameters. Those of other kinds, such as the output
+ * columns of a sublink, have their own numbers.
  */
 static bool
 FindAllParams(Node *node, List **allParams)
@@ -1971,7 +2072,7 @@ FindAllParams(Node *node, List **allParams)
 								 allParams,
 								 0);
 	}
-	else if (IsA(node, Param))
+	else if (IsA(node, Param) && ((Param *) node)->paramkind == PARAM_EXTERN)
 	{
 		Param	   *param = (Param *) node;
 

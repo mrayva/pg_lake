@@ -39,7 +39,27 @@ typedef struct PgLakeFileScan
 
 	/* true if we already determined that all rows match our filters */
 	bool		allRowsMatch;
+
+	/*
+	 * PgLakeFileConstants of the columns that have the same value in every
+	 * row of the file, which the scan takes without reading the file
+	 */
+	List	   *constants;
 }			PgLakeFileScan;
+
+/*
+ * PgLakeFileConstant is the value a column, by its field id, has in every row
+ * of a file, as text DuckDB casts to the column's type, or NULL.
+ */
+typedef struct PgLakeFileConstant
+{
+	int			fieldId;
+	char	   *value;
+}			PgLakeFileConstant;
+
+extern PGDLLEXPORT List *FileConstantsForDataFiles(IcebergTableMetadata * metadata,
+												   List *dataFiles);
+extern PGDLLEXPORT char *FileConstantsArgument(List *paths, List *fileConstants);
 
 /*
  * PgLakeTableScan represents a single table to scan.
@@ -54,6 +74,13 @@ typedef struct PgLakeTableScan
 
 	/* list of PgLakeFileScan for position delete files */
 	List	   *positionDeleteScans;
+
+	/* Equality scan structures are defined in equality_delete.h. */
+	List	   *equalityDeleteScans;
+	List	   *equalityDeleteReadGroups;
+
+	/* Successful footer validation is reusable for rescans of this snapshot. */
+	bool		equalityDeleteFilesValidated;
 
 	/* if we want to include child tables, a list of PgLakeTableScan */
 	List	   *childScans;
@@ -83,4 +110,6 @@ extern PGDLLEXPORT void CreateTableScanForIcebergMetadata(Oid relationId,
 														  IcebergTableMetadata * metadata,
 														  List *baseRestrictInfoList,
 														  List **fileScans,
-														  List **positionDeleteScans);
+														  List **positionDeleteScans,
+														  List **equalityDeleteScans,
+														  List **equalityDeleteReadGroups);

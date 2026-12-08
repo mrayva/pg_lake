@@ -25,6 +25,7 @@
 #include "utils/builtins.h"
 #include "utils/memutils.h"
 
+#include "pg_lake/iceberg/catalog_stats.h"
 #include "pg_lake/rest_catalog/rest_catalog.h"
 
 PG_FUNCTION_INFO_V1(register_namespace_to_rest_catalog);
@@ -37,6 +38,7 @@ PG_FUNCTION_INFO_V1(set_test_rest_catalog_auth_response);
 PG_FUNCTION_INFO_V1(test_rest_catalog_auth_provider_calls);
 PG_FUNCTION_INFO_V1(test_rest_catalog_auth_provider_endpoints);
 PG_FUNCTION_INFO_V1(fetch_rest_catalog_config_prefix_from_server);
+PG_FUNCTION_INFO_V1(catalog_stats_through_rendezvous);
 
 /*
 * register_namespace_to_rest_catalog is a test function that registers
@@ -103,7 +105,12 @@ get_rest_metadata_location(PG_FUNCTION_ARGS)
  * pipe-delimited summary:
  *
  *     "<access-key-id>|<scope>|<yes|no session token>|<expiry|noexpiry>|
- *      <region>|<endpoint>|<url-style>|<use-ssl>"
+ *      <region>|<url-style>"
+ *
+ * or, for an Azure SAS token:
+ *
+ *     "azure|<account>|<scope>|<sas-token>|<expiry in unix seconds|noexpiry>|
+ *      <blob-endpoint>|<dfs-endpoint>"
  *
  * A catalog may vend more than one credential, in which case the
  * summaries are joined with ';' in the order the catalog returned them.
@@ -137,16 +144,34 @@ get_rest_vended_credentials(PG_FUNCTION_ARGS)
 	{
 		VendedCredentials *creds = lfirst(credsCell);
 
-		appendStringInfo(&buf, "%s%s|%s|%s|%s|%s|%s|%s|%s",
+		if (creds->provider == VENDED_STORAGE_AZURE)
+		{
+			char	   *expiry = creds->expiresAt > 0 ?
+				psprintf(INT64_FORMAT,
+						 (int64) (creds->expiresAt / USECS_PER_SEC +
+								  (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) *
+								  SECS_PER_DAY)) :
+				"noexpiry";
+
+			appendStringInfo(&buf, "%sazure|%s|%s|%s|%s|%s|%s",
+							 buf.len > 0 ? ";" : "",
+							 creds->accountName,
+							 creds->scope ? creds->scope : "",
+							 creds->sasToken,
+							 expiry,
+							 creds->blobEndpoint ? creds->blobEndpoint : "",
+							 creds->dfsEndpoint ? creds->dfsEndpoint : "");
+			continue;
+		}
+
+		appendStringInfo(&buf, "%s%s|%s|%s|%s|%s|%s",
 						 buf.len > 0 ? ";" : "",
 						 creds->accessKeyId ? creds->accessKeyId : "",
 						 creds->scope ? creds->scope : "",
 						 creds->sessionToken ? "yes" : "no",
 						 creds->expiresAt > 0 ? "expiry" : "noexpiry",
 						 creds->region ? creds->region : "",
-						 creds->endpoint ? creds->endpoint : "",
-						 creds->urlStyle ? creds->urlStyle : "",
-						 creds->useSsl ? creds->useSsl : "");
+						 creds->urlStyle ? creds->urlStyle : "");
 	}
 
 	PG_RETURN_TEXT_P(cstring_to_text(buf.data));
@@ -331,4 +356,25 @@ fetch_rest_catalog_config_prefix_from_server(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 
 	PG_RETURN_TEXT_P(cstring_to_text(prefix));
+}
+
+
+/*
+ * catalog_stats_through_rendezvous returns the counters the way another
+ * extension does: through the function pg_lake_iceberg leaves in its
+ * rendezvous variable, with this function's own fcinfo.  An empty slot is an
+ * error here, where such an extension would return no rows.
+ */
+Datum
+catalog_stats_through_rendezvous(PG_FUNCTION_ARGS)
+{
+	void	  **slot = find_rendezvous_variable(PG_LAKE_CATALOG_STATS_FUNCTION);
+	PGFunction	stats = (PGFunction) *slot;
+
+	if (stats == NULL)
+		ereport(ERROR,
+				(errmsg("pg_lake_iceberg left no function in \"%s\"",
+						PG_LAKE_CATALOG_STATS_FUNCTION)));
+
+	return stats(fcinfo);
 }

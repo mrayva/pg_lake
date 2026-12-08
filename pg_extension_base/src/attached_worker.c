@@ -31,6 +31,7 @@
 
 #include "access/htup_details.h"
 #include "access/xact.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_authid.h"
 #include "commands/dbcommands.h"
 #include "pg_extension_base/attached_worker.h"
@@ -74,10 +75,20 @@
 #define ATTACHED_WORKER_KEY_QUEUE		3
 #define ATTACHED_WORKER_KEY_FLAGS		4
 #define ATTACHED_WORKER_KEY_TUPLE_QUEUE	5
-#define ATTACHED_WORKER_NKEYS			6
+#define ATTACHED_WORKER_KEY_SEARCH_PATH	6
+#define ATTACHED_WORKER_KEY_TIMEOUTS	7
+#define ATTACHED_WORKER_NKEYS			8
 
 #define ATTACHED_WORKER_FLAG_RETURN_RESULTS	0x01
 #define ATTACHED_WORKER_FLAG_CALLER_WRITABLE	0x02
+
+/* the caller's timeouts, in milliseconds (see StartAttachedWorkerInternal) */
+typedef struct AttachedWorkerTimeouts
+{
+	int			statementTimeout;
+	int			lockTimeout;
+	int			transactionTimeout;
+}			AttachedWorkerTimeouts;
 
 /* SQL-callable functions */
 PG_FUNCTION_INFO_V1(pg_extension_base_run_attached_worker);
@@ -96,10 +107,35 @@ static char *ProcessProtocolMessages(AttachedWorker * worker, bool nowait,
 									 TupleDesc *resultDesc);
 static void ValidateWorkerTupleDesc(TupleDesc workerDesc, TupleDesc expectedDesc);
 static void ExecuteSqlString(const char *sql, shm_mq_handle *tupleQueue);
+static void ExecuteSqlStringInContext(const char *sql, MemoryContext parseContext,
+									  shm_mq_handle *tupleQueue,
+									  CommandDest commandDest);
+static void TrackLiveAttachedWorker(BackgroundWorkerHandle *workerHandle);
+static void RemoveAttachedWorkerHandle(BackgroundWorkerHandle *workerHandle);
+static void StopLiveAttachedWorkersAtExit(int code, Datum arg);
 
 #if PG_VERSION_NUM < 170000
 static bool UserOidIsLoginRole(Oid userOid);
 #endif
+
+/*
+ * The attached workers this process has started and not ended yet.
+ *
+ * Every caller ends its worker from a PG_FINALLY, which covers an ERROR but
+ * not a FATAL: a FATAL goes straight to proc_exit without unwinding the
+ * PG_TRY, so the worker would be left running with nobody to read from it.
+ * That is not an exotic case -- terminating a background worker raises FATAL
+ * in it, which is how a base worker is stopped -- and the orphan keeps every
+ * lock its command had taken, so whatever the terminating caller does next
+ * can deadlock against a worker it believes is gone.
+ *
+ * before_shmem_exit callbacks do run on proc_exit, so this is the list
+ * StopLiveAttachedWorkersAtExit walks.  It holds handles rather than
+ * AttachedWorkers because the structs are the caller's, allocated in whatever
+ * context it was running in, and that context is gone by then.
+ */
+static List *LiveAttachedWorkerHandles = NIL;
+static bool LiveAttachedWorkerExitCallbackSet = false;
 
 
 /*
@@ -153,7 +189,12 @@ RunAttachedWorker(char *command, char *databaseName, char *userName, ReturnSetIn
 
 	PG_TRY();
 	{
-		do
+		/*
+		 * Read until the queue detaches, not until the worker stops: it sends
+		 * CommandComplete before it commits, and an error from the commit
+		 * comes after that.
+		 */
+		for (;;)
 		{
 			CHECK_FOR_INTERRUPTS();
 
@@ -172,7 +213,6 @@ RunAttachedWorker(char *command, char *databaseName, char *userName, ReturnSetIn
 			tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 			commandId++;
 		}
-		while (IsAttachedWorkerRunning(worker));
 	}
 	PG_FINALLY();
 	{
@@ -340,6 +380,31 @@ StartAttachedWorkerInternal(char *command, char *databaseName, char *userName,
 	if (!XactReadOnly)
 		flags |= ATTACHED_WORKER_FLAG_CALLER_WRITABLE;
 
+	/*
+	 * The worker resolves names through the caller's search_path, not the one
+	 * it would get from ALTER DATABASE/ROLE ... SET.  Those defaults are set
+	 * by the database owner, and the worker often runs as a more privileged
+	 * role than they are (callers use it to run commands as the superuser),
+	 * so an owner-set path could point an unqualified name in the command at
+	 * a function or operator of theirs.  The caller already chose the path
+	 * its command was written against, so the worker uses that one.
+	 */
+	char	   *searchPath = namespace_search_path;
+
+	/*
+	 * The same goes for the timeouts.  The worker would otherwise take ALTER
+	 * DATABASE/ROLE ... SET ones the caller is not subject to, and fail the
+	 * caller's work on a bound it never set.  The caller's own timeouts still
+	 * bound the worker, which ends when the caller's statement does.
+	 */
+	AttachedWorkerTimeouts timeouts = {
+		.statementTimeout = StatementTimeout,
+		.lockTimeout = LockTimeout,
+#if PG_VERSION_NUM >= 170000
+		.transactionTimeout = TransactionTimeout,
+#endif
+	};
+
 	/* estimate size of the background worker input */
 	shm_toc_estimator sharedMemoryEstimator;
 
@@ -347,6 +412,8 @@ StartAttachedWorkerInternal(char *command, char *databaseName, char *userName,
 	shm_toc_estimate_chunk(&sharedMemoryEstimator, strlen(databaseName) + 1);
 	shm_toc_estimate_chunk(&sharedMemoryEstimator, strlen(userName) + 1);
 	shm_toc_estimate_chunk(&sharedMemoryEstimator, strlen(command) + 1);
+	shm_toc_estimate_chunk(&sharedMemoryEstimator, strlen(searchPath) + 1);
+	shm_toc_estimate_chunk(&sharedMemoryEstimator, sizeof(AttachedWorkerTimeouts));
 	shm_toc_estimate_chunk(&sharedMemoryEstimator, QUEUE_SIZE);
 	shm_toc_estimate_chunk(&sharedMemoryEstimator, sizeof(uint32));
 	if (flags & ATTACHED_WORKER_FLAG_RETURN_RESULTS)
@@ -377,6 +444,16 @@ StartAttachedWorkerInternal(char *command, char *databaseName, char *userName,
 
 	strcpy(commandInShm, command);
 	shm_toc_insert(toc, ATTACHED_WORKER_KEY_COMMAND, commandInShm);
+
+	char	   *searchPathInShm = shm_toc_allocate(toc, strlen(searchPath) + 1);
+
+	strcpy(searchPathInShm, searchPath);
+	shm_toc_insert(toc, ATTACHED_WORKER_KEY_SEARCH_PATH, searchPathInShm);
+
+	AttachedWorkerTimeouts *timeoutsInShm = shm_toc_allocate(toc, sizeof(AttachedWorkerTimeouts));
+
+	*timeoutsInShm = timeouts;
+	shm_toc_insert(toc, ATTACHED_WORKER_KEY_TIMEOUTS, timeoutsInShm);
 
 	/* set up the shared memory queue for responses */
 	shm_mq	   *outputQueue = shm_mq_create(shm_toc_allocate(toc, QUEUE_SIZE), QUEUE_SIZE);
@@ -419,7 +496,24 @@ StartAttachedWorkerInternal(char *command, char *databaseName, char *userName,
 	worker.bgw_notify_pid = MyProcPid;
 
 	BackgroundWorkerHandle *workerHandle;
-	bool		registered = RegisterDynamicBackgroundWorker(&worker, &workerHandle);
+
+	/*
+	 * In TopMemoryContext, because the handle outlives this call by as long
+	 * as the worker does: it is what StopLiveAttachedWorkersAtExit terminates
+	 * the worker through, and that runs after the context this was called in
+	 * has been reset.  EndAttachedWorker frees it.
+	 */
+	MemoryContext callerContext = MemoryContextSwitchTo(TopMemoryContext);
+	bool		registered = false;
+
+	/*
+	 * A test cannot fill every worker slot, so it gets to say there are none
+	 * free, without a worker being registered behind its back.
+	 */
+	if (!IS_INJECTION_POINT_ATTACHED_COMPAT("attached-worker-out-of-slots"))
+		registered = RegisterDynamicBackgroundWorker(&worker, &workerHandle);
+
+	MemoryContextSwitchTo(callerContext);
 
 	if (!registered)
 	{
@@ -429,6 +523,12 @@ StartAttachedWorkerInternal(char *command, char *databaseName, char *userName,
 						errmsg("out of background worker slots"),
 						errhint("You might need to increase max_worker_processes.")));
 	}
+
+	/*
+	 * Before the first thing below that can throw, so that a worker which is
+	 * already registered is never untracked while it is alive.
+	 */
+	TrackLiveAttachedWorker(workerHandle);
 
 	/*
 	 * Associate the queues with the worker. Without a handle, shm_mq cannot
@@ -448,7 +548,36 @@ StartAttachedWorkerInternal(char *command, char *databaseName, char *userName,
 	 * finishing the command.
 	 */
 	pid_t		pid = 0;
-	BgwHandleStatus status = WaitForBackgroundWorkerStartup(workerHandle, &pid);
+	BgwHandleStatus status;
+
+	PG_TRY();
+	{
+		/* lets a test fail a launch the way a cancel during the wait does */
+		INJECTION_POINT_COMPAT("attached-worker-before-startup-wait");
+
+		status = WaitForBackgroundWorkerStartup(workerHandle, &pid);
+	}
+	PG_CATCH();
+	{
+		/*
+		 * The caller never gets this worker back, so it would run its command
+		 * to the end, and commit, while the caller reports the error.  Held
+		 * interrupts keep a second cancel from cutting the wait short.
+		 */
+		HOLD_INTERRUPTS();
+		TerminateBackgroundWorker(workerHandle);
+		BgwHandleStatus shutdownStatus = WaitForBackgroundWorkerShutdown(workerHandle);
+
+		RESUME_INTERRUPTS();
+
+		dsm_detach(seg);
+
+		if (shutdownStatus == BGWH_STOPPED)
+			RemoveAttachedWorkerHandle(workerHandle);
+
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 	if (status != BGWH_STARTED && status != BGWH_STOPPED)
 	{
@@ -716,8 +845,16 @@ ReadResultsFromAttachedWorker(AttachedWorker * worker, Tuplestorestate *store,
 
 	DestroyTupleQueueReader(reader);
 
-	/* Final drain to catch any trailing errors or notices */
-	ProcessProtocolMessages(worker, true, NULL);
+	/*
+	 * The tuple queue closes when the query ends, before the worker commits,
+	 * so wait here for the protocol queue to detach.  That raises an error
+	 * from the commit, and keeps EndAttachedWorker from terminating a worker
+	 * that is still committing.
+	 */
+	bool		nowait = false;
+
+	while (ProcessProtocolMessages(worker, nowait, NULL) != NULL)
+		;
 }
 
 
@@ -729,6 +866,10 @@ bool
 IsAttachedWorkerRunning(AttachedWorker * worker)
 {
 	pid_t		pid;
+
+	/* ended workers have had their handle freed, and are not running */
+	if (worker->workerHandle == NULL)
+		return false;
 
 	return GetBackgroundWorkerPid(worker->workerHandle, &pid) != BGWH_STOPPED;
 }
@@ -752,6 +893,104 @@ EndAttachedWorker(AttachedWorker * worker)
 
 	dsm_detach(worker->sharedMemorySegment);
 	worker->sharedMemorySegment = NULL;
+
+	/*
+	 * After the detach, not before: the queue handles were given this handle
+	 * (shm_mq_set_handle), so it has to outlive them.
+	 */
+	RemoveAttachedWorkerHandle(worker->workerHandle);
+	worker->workerHandle = NULL;
+}
+
+
+/*
+ * TrackLiveAttachedWorker records a started worker as one this process still
+ * has to reap, and makes sure proc_exit will reap it.
+ */
+static void
+TrackLiveAttachedWorker(BackgroundWorkerHandle *workerHandle)
+{
+	if (!LiveAttachedWorkerExitCallbackSet)
+	{
+		before_shmem_exit(StopLiveAttachedWorkersAtExit, (Datum) 0);
+		LiveAttachedWorkerExitCallbackSet = true;
+	}
+
+	/*
+	 * The switch is for the list, which the first lappend here allocates; the
+	 * handle it comes to hold is already in TopMemoryContext, put there by
+	 * StartAttachedWorkerInternal when it registered the worker.
+	 */
+	MemoryContext callerContext = MemoryContextSwitchTo(TopMemoryContext);
+
+	LiveAttachedWorkerHandles = lappend(LiveAttachedWorkerHandles, workerHandle);
+	MemoryContextSwitchTo(callerContext);
+}
+
+
+/*
+ * RemoveAttachedWorkerHandle drops a reaped worker from the list and frees its
+ * handle.  The worker is gone by the time this is called, so the handle has no
+ * reader left: IsAttachedWorkerRunning reports a worker without one as stopped.
+ */
+static void
+RemoveAttachedWorkerHandle(BackgroundWorkerHandle *workerHandle)
+{
+	pid_t		workerPid PG_USED_FOR_ASSERTS_ONLY = 0;
+
+	if (workerHandle == NULL)
+		return;
+
+	Assert(GetBackgroundWorkerPid(workerHandle, &workerPid) == BGWH_STOPPED);
+
+	/* no switch needed: list_delete_ptr only shrinks the list in place */
+	LiveAttachedWorkerHandles = list_delete_ptr(LiveAttachedWorkerHandles,
+												workerHandle);
+
+	pfree(workerHandle);
+}
+
+
+/*
+ * StopLiveAttachedWorkersAtExit terminates the attached workers this process
+ * never got to end itself, and waits for them.
+ *
+ * The wait is the point as much as the signal.  A caller that stopped this
+ * process is entitled to read "the process is gone" as "the work it was doing
+ * has stopped", and it only means that if the worker doing the work is gone
+ * too.
+ */
+static void
+StopLiveAttachedWorkersAtExit(int code, Datum arg)
+{
+	ListCell   *handleCell = NULL;
+
+	/*
+	 * No PG_TRY around this: neither call below throws.  proc_exit_prepare
+	 * raised InterruptHoldoffCount before running us, so the
+	 * CHECK_FOR_INTERRUPTS inside the wait cannot fire, and a postmaster that
+	 * dies while we wait is reported as a status rather than an error.
+	 */
+	foreach(handleCell, LiveAttachedWorkerHandles)
+	{
+		BackgroundWorkerHandle *workerHandle =
+			(BackgroundWorkerHandle *) lfirst(handleCell);
+		pid_t		workerPid = 0;
+
+		if (GetBackgroundWorkerPid(workerHandle, &workerPid) == BGWH_STOPPED)
+			continue;
+
+		TerminateBackgroundWorker(workerHandle);
+
+		/*
+		 * Without a postmaster there is nothing left to reap the rest of the
+		 * list with, and those workers are going down with it anyway.
+		 */
+		if (WaitForBackgroundWorkerShutdown(workerHandle) == BGWH_POSTMASTER_DIED)
+			break;
+	}
+
+	LiveAttachedWorkerHandles = NIL;
 }
 
 
@@ -793,6 +1032,10 @@ AttachedWorkerMain(Datum mainArg)
 	char	   *databaseName = shm_toc_lookup(toc, ATTACHED_WORKER_KEY_DATABASE, false);
 	char	   *userName = shm_toc_lookup(toc, ATTACHED_WORKER_KEY_USERNAME, false);
 	char	   *command = shm_toc_lookup(toc, ATTACHED_WORKER_KEY_COMMAND, false);
+
+	/* missing_ok, like the flags below, for a caller on an older library */
+	char	   *searchPath = shm_toc_lookup(toc, ATTACHED_WORKER_KEY_SEARCH_PATH, true);
+	AttachedWorkerTimeouts *timeouts = shm_toc_lookup(toc, ATTACHED_WORKER_KEY_TIMEOUTS, true);
 	shm_mq	   *messageQueue = shm_toc_lookup(toc, ATTACHED_WORKER_KEY_QUEUE, false);
 
 	/* Read flags (missing_ok for backward compatibility) */
@@ -845,6 +1088,29 @@ AttachedWorkerMain(Datum mainArg)
 		SetConfigOption("default_transaction_read_only", "off",
 						PGC_USERSET, PGC_S_SESSION);
 
+	/*
+	 * Use the caller's search_path (see StartAttachedWorkerInternal).  It is
+	 * set at session level, so it overrides ALTER DATABASE/ROLE ... SET, and
+	 * a COMMIT or ROLLBACK in the command cannot undo it.
+	 */
+	if (searchPath != NULL)
+		SetConfigOption("search_path", searchPath, PGC_USERSET, PGC_S_SESSION);
+
+	/* likewise the caller's timeouts, before the transaction arms them */
+	if (timeouts != NULL)
+	{
+		SetConfigOption("statement_timeout",
+						psprintf("%d", timeouts->statementTimeout),
+						PGC_USERSET, PGC_S_SESSION);
+		SetConfigOption("lock_timeout", psprintf("%d", timeouts->lockTimeout),
+						PGC_USERSET, PGC_S_SESSION);
+#if PG_VERSION_NUM >= 170000
+		SetConfigOption("transaction_timeout",
+						psprintf("%d", timeouts->transactionTimeout),
+						PGC_USERSET, PGC_S_SESSION);
+#endif
+	}
+
 	/* Start the transaction */
 	StartTransactionCommand();
 
@@ -883,13 +1149,42 @@ ExecuteSqlString(const char *sql, shm_mq_handle *tupleQueue)
 {
 	/*
 	 * Create a memory context for parsing that survives commands that
-	 * internally commit.
+	 * internally commit.  Never freed: this backend exits after one command.
 	 */
 	MemoryContext parseContext = AllocSetContextCreate(TopMemoryContext,
 													   "pg_extension_base worker parse",
 													   ALLOCSET_DEFAULT_MINSIZE,
 													   ALLOCSET_DEFAULT_INITSIZE,
 													   ALLOCSET_DEFAULT_MAXSIZE);
+
+	ExecuteSqlStringInContext(sql, parseContext, tupleQueue, DestRemote);
+}
+
+/*
+ * ExecuteSqlStringDiscardingResults runs sql the way an attached worker runs
+ * its command, at top level and with results discarded, so that a lone CALL in
+ * it may commit.  For a backend that runs many commands over its life, such as
+ * a base worker.
+ *
+ * The caller must be in a transaction and outside any transaction block, and
+ * owns parseContext: it has to survive the command's own commits, and the
+ * caller resets it afterwards, whether or not the command succeeded.
+ */
+void
+ExecuteSqlStringDiscardingResults(const char *sql, MemoryContext parseContext)
+{
+	ExecuteSqlStringInContext(sql, parseContext, NULL, DestNone);
+}
+
+/*
+ * ExecuteSqlStringInContext keeps parse and plan trees in parseContext and
+ * sends command tags to commandDest: an attached worker's registrant reads
+ * them, and a backend with no client has nowhere to send them.
+ */
+static void
+ExecuteSqlStringInContext(const char *sql, MemoryContext parseContext,
+						  shm_mq_handle *tupleQueue, CommandDest commandDest)
+{
 	MemoryContext oldContext = MemoryContextSwitchTo(parseContext);
 
 	/*
@@ -919,7 +1214,7 @@ ExecuteSqlString(const char *sql, shm_mq_handle *tupleQueue)
 
 		set_ps_display(GetCommandTagName(commandTag));
 
-		BeginCommand(commandTag, DestRemote);
+		BeginCommand(commandTag, commandDest);
 
 		/* Set up a snapshot if parse analysis/planning will need one. */
 		bool		snapshotSet = false;
@@ -1033,7 +1328,7 @@ ExecuteSqlString(const char *sql, shm_mq_handle *tupleQueue)
 		 * results.  The user backend will report these in the absence of any
 		 * true query results.
 		 */
-		EndCommand(&qc, DestRemote, false);
+		EndCommand(&qc, commandDest, false);
 
 		/* Clean up the portal. */
 		PortalDrop(portal, false);

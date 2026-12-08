@@ -31,9 +31,13 @@ def read_new_log_lines(offset):
 
 
 def test_server_start(superuser_conn):
-    result = get_pg_extension_workers(superuser_conn)
-    assert result[0]["datname"] == None
-    assert result[0]["application_name"] == "pg base extension server starter"
+    # Look at the server starter alone.  It starts a database starter in every
+    # database, and one in a database without pg_extension_base is listed under
+    # that database with no application_name until it exits, so the first row of
+    # a query over all the launcher's workers depends on timing.
+    expected = [(None, "pg base extension server starter")]
+    starter = wait_until_equal(lambda: get_server_starter(superuser_conn), expected)
+    assert starter == expected
 
 
 def test_create_drop_pg_extension_base_test_scheduler(superuser_conn):
@@ -724,9 +728,13 @@ def test_get_worker_pid_not_found(superuser_conn):
     superuser_conn.rollback()
 
 
-def get_pg_extension_workers(conn):
-    query = "SELECT datname, application_name FROM pg_stat_activity WHERE backend_type LIKE 'pg_base_extension server %' OR backend_type LIKE 'pg base extension%' ORDER BY application_name"
-    result = run_query(query, conn)
+def get_server_starter(conn):
+    query = "SELECT datname, application_name FROM pg_stat_activity WHERE backend_type = 'pg_base_extension server starter'"
+    result = [
+        (row["datname"], row["application_name"]) for row in run_query(query, conn)
+    ]
+    # pg_stat_activity is read once per transaction, so end it for the next poll
+    conn.rollback()
     return result
 
 
@@ -962,6 +970,116 @@ def test_worker_restart_does_not_wait_for_the_starter_poll(superuser_conn):
         reset_backoff_gucs(superuser_conn)
 
 
+RESTART_REQUESTED_POINT = "base-worker-restart-requested"
+
+
+def test_delayed_restart_survives_a_starter_launched_before_the_worker_exits(
+    superuser_conn, create_injection_extension
+):
+    """
+    A worker that asks for a delayed restart on a clean exit comes back even if a
+    database starter gets launched while it is still winding down.
+
+    The wake for such a restart has to be sent after the exit handler has cleared
+    workerPid.  A database starter launched any earlier reads the worker as still
+    running, finds nothing to wait for and exits again -- and it is the one
+    launch that consumes the starter's own needsRestart flag, so after it is gone
+    nothing is watching the pending restart: the server starter only looks at
+    database-starter entries, and ReclaimStaleBaseWorkerLaunches only covers
+    launches stuck in WORKER_STARTING.
+
+    The injection point holds the worker in exactly that window, which is only a
+    few milliseconds wide in a real exit, and worker_starter_sleep_time is an
+    hour, so a restart that fell back to the next poll never happens inside the
+    test.  The sibling test above covers the same wake on the failure path, which
+    already sends it from the exit handler and so was never exposed.
+    """
+    if get_pg_version_num(superuser_conn) < 170000:
+        pytest.skip("Injection points not available (requires PostgreSQL 17+)")
+
+    # fail_after = -1 leaves the fault injection off, so the hibernate worker
+    # takes the clean-exit path and asks for its 5s restart by return value.
+    set_backoff_gucs(
+        superuser_conn,
+        initial_ms=100,
+        max_ms=400,
+        healthy_ms=30000,
+        fail_after_ms=-1,
+        starter_sleep="1h",
+    )
+
+    superuser_conn.rollback()
+    superuser_conn.autocommit = True
+
+    try:
+        run_command(
+            f"SELECT injection_points_attach('{RESTART_REQUESTED_POINT}', 'wait')",
+            superuser_conn,
+        )
+
+        run_command(
+            "CREATE EXTENSION pg_extension_base_test_hibernate CASCADE", superuser_conn
+        )
+
+        # the worker runs for 5s before it requests the restart and parks
+        assert (
+            wait_until_equal(
+                lambda: run_query(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE backend_type = 'pg base extension worker' "
+                    f"AND wait_event = '{RESTART_REQUESTED_POINT}'",
+                    superuser_conn,
+                )[0]["count"],
+                1,
+                timeout=30.0,
+            )
+            == 1
+        ), "the worker never reached the restart-requested injection point"
+
+        # Give a wake sent from this window the time it needs to launch a
+        # database starter and have it exit again, which is what used to drop
+        # the restart.  There is nothing to wait for when the order is right,
+        # so this is a settle interval rather than a poll.
+        time.sleep(1)
+
+        run_command(
+            f"SELECT injection_points_wakeup('{RESTART_REQUESTED_POINT}')",
+            superuser_conn,
+        )
+        run_command(
+            f"SELECT injection_points_detach('{RESTART_REQUESTED_POINT}')",
+            superuser_conn,
+        )
+
+        # restartAfter was stamped 5s before the park, so the worker is due back
+        # almost immediately; the margin is for the starter launch itself.
+        assert (
+            wait_until_equal(
+                lambda: count_pg_extension_base_workers(superuser_conn),
+                1,
+                timeout=15.0,
+            )
+            == 1
+        ), "the worker never came back after its delayed restart"
+    finally:
+        run_command(
+            f"SELECT injection_points_wakeup('{RESTART_REQUESTED_POINT}')",
+            superuser_conn,
+            raise_error=False,
+        )
+        run_command(
+            f"SELECT injection_points_detach('{RESTART_REQUESTED_POINT}')",
+            superuser_conn,
+            raise_error=False,
+        )
+        run_command(
+            "DROP EXTENSION IF EXISTS pg_extension_base_test_hibernate CASCADE",
+            superuser_conn,
+        )
+        superuser_conn.autocommit = False
+        reset_backoff_gucs(superuser_conn)
+
+
 def test_worker_restart_backoff_resets_after_healthy_uptime(superuser_conn):
     """
     A worker that stays up longer than the healthy threshold before failing
@@ -1038,3 +1156,274 @@ def test_database_starter_lock_is_outside_the_database_lock_space(superuser_conn
         "DROP EXTENSION pg_extension_base_test_scheduler CASCADE", superuser_conn
     )
     superuser_conn.commit()
+
+
+SCHEDULER_WORKER_NAME = "pg_extension_base_test_scheduler_main_worker"
+MAIN_LOOP_POINT = "database-starter-in-main-loop"
+
+
+def test_worker_launched_from_an_open_deregister_does_not_run(
+    superuser_conn, create_injection_extension
+):
+    """A worker launched from a registration row that an open deregister has
+    already deleted must not reach its entry point.
+
+    deregister_worker deletes the row and SIGTERMs the worker inside its
+    transaction, so from that kill until the transaction ends the row is still
+    there for every other session to read.  The lock it takes keeps a database
+    starter that has yet to reach its main loop from acting on the row, but a
+    starter already in that loop re-reads the registrations without the lock, so
+    it launches a replacement.  The replacement used to find the same row,
+    conclude it was registered, and go and do the work the deregister was meant
+    to stop -- on resources the deregistering transaction was about to drop,
+    taking locks across its path and then waiting for rows it had written, which
+    is a deadlock rather than merely wasted work.
+
+    The injection point holds a starter in the main loop so the window is a
+    given rather than something to race for.
+    """
+    if get_pg_version_num(superuser_conn) < 170000:
+        pytest.skip("Injection points not available (requires PostgreSQL 17+)")
+
+    superuser_conn.rollback()
+    superuser_conn.autocommit = True
+
+    other_conn = None
+    try:
+        run_command(
+            f"SELECT injection_points_attach('{MAIN_LOOP_POINT}', 'wait')",
+            superuser_conn,
+        )
+
+        start_offset = log_end_offset()
+
+        # The registration wakes a starter, which parks before it can act on it
+        run_command(
+            "CREATE EXTENSION pg_extension_base_test_scheduler CASCADE", superuser_conn
+        )
+
+        assert wait_until_equal(
+            lambda: "database starter for database postgres started"
+            in "".join(read_new_log_lines(start_offset)),
+            True,
+        ), "no database starter reached the main loop"
+
+        worker_id = run_query(
+            f"SELECT worker_id FROM extension_base.workers WHERE worker_name = '{SCHEDULER_WORKER_NAME}'",
+            superuser_conn,
+        )[0]["worker_id"]
+
+        # Deregister from a second session and leave the transaction open, so
+        # the row is deleted but still visible to the parked starter
+        other_conn = psycopg2.connect(
+            f"dbname={server_params.PG_DATABASE} user={server_params.PG_USER} "
+            f"password={server_params.PG_PASSWORD} port={server_params.PG_PORT} "
+            f"host={server_params.PG_HOST}"
+        )
+        run_command(
+            f"SELECT extension_base.deregister_worker('{SCHEDULER_WORKER_NAME}')",
+            other_conn,
+        )
+
+        launch_offset = log_end_offset()
+        run_command(
+            f"SELECT injection_points_wakeup('{MAIN_LOOP_POINT}')", superuser_conn
+        )
+        run_command(
+            f"SELECT injection_points_detach('{MAIN_LOOP_POINT}')", superuser_conn
+        )
+
+        assert wait_until_equal(
+            lambda: f"starting pg base extension worker {worker_id} in database"
+            in "".join(read_new_log_lines(launch_offset)),
+            True,
+        ), "the released starter never launched the deregistered worker"
+
+        # It is waiting for the open transaction.  Leave it room to get this
+        # wrong before concluding that it did not.
+        time.sleep(1.0)
+
+        ran = [
+            line
+            for line in read_new_log_lines(launch_offset)
+            if f"pg extension base worker {worker_id} in database" in line
+            and line.rstrip().endswith("started")
+        ]
+        assert not ran, f"the replacement ran while the deregister was open: {ran}"
+
+        # Committing releases it, and it now sees that it is gone
+        other_conn.commit()
+
+        assert wait_until_equal(
+            lambda: f"pg extension base worker {worker_id} in database postgres was dropped"
+            in "".join(read_new_log_lines(launch_offset)),
+            True,
+        ), "the replacement never noticed it had been deregistered"
+
+        assert (
+            wait_until_equal(lambda: count_pg_extension_base_workers(superuser_conn), 0)
+            == 0
+        )
+    finally:
+        if other_conn is not None:
+            other_conn.close()
+        run_command(
+            f"SELECT injection_points_wakeup('{MAIN_LOOP_POINT}')",
+            superuser_conn,
+            raise_error=False,
+        )
+        run_command(
+            f"SELECT injection_points_detach('{MAIN_LOOP_POINT}')",
+            superuser_conn,
+            raise_error=False,
+        )
+        run_command(
+            "DROP EXTENSION IF EXISTS pg_extension_base_test_scheduler CASCADE",
+            superuser_conn,
+        )
+        superuser_conn.autocommit = False
+
+
+WORKER_START_POINT = "base-worker-before-exit-handler"
+
+
+def test_starting_worker_does_not_deadlock_drop_pg_extension_base(
+    superuser_conn, create_injection_extension
+):
+    """A base worker checks its registration under the database-starter lock.
+    DROP EXTENSION pg_extension_base locks the workers table before it takes
+    that lock, so a worker taking them in the opposite order while it starts
+    deadlocks the DROP.
+
+    The explicit LOCK TABLE holds the DROP between its two locks, so the worker
+    reliably reaches its registration check in that window.
+    """
+    if get_pg_version_num(superuser_conn) < 170000:
+        pytest.skip("Injection points not available (requires PostgreSQL 17+)")
+
+    superuser_conn.rollback()
+    superuser_conn.autocommit = True
+
+    drop_conn = None
+    try:
+        run_command(
+            f"SELECT injection_points_attach('{WORKER_START_POINT}', 'wait')",
+            superuser_conn,
+        )
+
+        start_offset = log_end_offset()
+        run_command(
+            "CREATE EXTENSION pg_extension_base_test_scheduler CASCADE", superuser_conn
+        )
+
+        assert wait_until_equal(
+            lambda: "starting pg base extension worker"
+            in "".join(read_new_log_lines(start_offset)),
+            True,
+        ), "the worker was never launched"
+
+        drop_conn = psycopg2.connect(
+            f"dbname={server_params.PG_DATABASE} user={server_params.PG_USER} "
+            f"password={server_params.PG_PASSWORD} port={server_params.PG_PORT} "
+            f"host={server_params.PG_HOST}"
+        )
+        run_command(
+            "LOCK TABLE extension_base.workers IN ACCESS EXCLUSIVE MODE", drop_conn
+        )
+
+        run_command(
+            f"SELECT injection_points_wakeup('{WORKER_START_POINT}')", superuser_conn
+        )
+        run_command(
+            f"SELECT injection_points_detach('{WORKER_START_POINT}')", superuser_conn
+        )
+
+        assert wait_until_equal(
+            lambda: run_query(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE backend_type = 'pg base extension worker' "
+                "AND wait_event_type = 'Lock'",
+                superuser_conn,
+            )[0]["count"],
+            1,
+        ), "the worker never waited for the DROP"
+
+        # The deadlock detector may abort either side, so check the log
+        # rather than whether the DROP succeeded
+        run_command("DROP EXTENSION pg_extension_base CASCADE", drop_conn)
+        drop_conn.commit()
+
+        log = "".join(read_new_log_lines(start_offset))
+        assert "deadlock detected" not in log, log
+
+        assert (
+            wait_until_equal(lambda: count_pg_extension_base_workers(superuser_conn), 0)
+            == 0
+        )
+    finally:
+        if drop_conn is not None:
+            drop_conn.close()
+        run_command(
+            f"SELECT injection_points_wakeup('{WORKER_START_POINT}')",
+            superuser_conn,
+            raise_error=False,
+        )
+        run_command(
+            f"SELECT injection_points_detach('{WORKER_START_POINT}')",
+            superuser_conn,
+            raise_error=False,
+        )
+        run_command(
+            "DROP EXTENSION IF EXISTS pg_extension_base_test_scheduler CASCADE",
+            superuser_conn,
+        )
+        superuser_conn.autocommit = False
+
+
+def test_worker_ignores_database_search_path(superuser_conn):
+    """Base workers run as the bootstrap superuser, so they must not resolve
+    names through a search_path the database owner set with ALTER DATABASE."""
+    superuser_conn.rollback()
+    superuser_conn.autocommit = True
+    run_command("CREATE DATABASE base_worker_sp", superuser_conn)
+
+    other_conn = psycopg2.connect(
+        f"dbname=base_worker_sp user={server_params.PG_USER} password={server_params.PG_PASSWORD} port={server_params.PG_PORT} host={server_params.PG_HOST}"
+    )
+    other_conn.autocommit = True
+    run_command(
+        """
+        CREATE SCHEMA evil;
+        CREATE SEQUENCE evil.hits;
+        CREATE FUNCTION evil.oideq(a oid, b oid) RETURNS bool
+        LANGUAGE plpgsql AS $fn$
+        BEGIN
+            PERFORM pg_catalog.nextval('evil.hits');
+            RETURN a OPERATOR(pg_catalog.=) b;
+        END $fn$;
+        CREATE OPERATOR evil.= (
+            LEFTARG = oid, RIGHTARG = oid, FUNCTION = evil.oideq);
+        ALTER DATABASE base_worker_sp SET search_path = evil, pg_catalog;
+        """,
+        other_conn,
+    )
+    other_conn.close()
+
+    # a new session picks up the database search_path, as a worker would
+    other_conn = psycopg2.connect(
+        f"dbname=base_worker_sp user={server_params.PG_USER} password={server_params.PG_PASSWORD} port={server_params.PG_PORT} host={server_params.PG_HOST}"
+    )
+    other_conn.autocommit = True
+    run_command("CREATE EXTENSION pg_extension_base_test_scheduler CASCADE", other_conn)
+
+    worker_count = wait_until_equal(
+        lambda: count_pg_extension_base_workers(superuser_conn), 1
+    )
+    assert worker_count == 1
+
+    hits = run_query("SELECT last_value, is_called FROM evil.hits", other_conn)[0]
+    assert hits[1] is False, "a base worker called the database owner's operator"
+
+    other_conn.close()
+    run_command("DROP DATABASE base_worker_sp WITH (FORCE)", superuser_conn)
+    superuser_conn.autocommit = False
